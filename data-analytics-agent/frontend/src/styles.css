@@ -1272,6 +1272,8 @@ pre, code, .code-editor {
   position: relative;
   min-height: 320px;
   min-width: 0;
+  /* Keep the previous Plotly SVG inside the chart while its resize settles. */
+  overflow-x: clip;
 }
 .chart-shell > .loading {
   position: absolute;

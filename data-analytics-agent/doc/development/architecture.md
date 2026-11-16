@@ -199,10 +199,12 @@ standard POST run binding. Reviews and clarification retain their existing comma
 endpoints. React replaces active-run polling with this attachment and reads full
 details when findings, reviews or terminal state change.
 
-The dashboard's `/surface` endpoint exports a bounded A2UI v0.9.1 evidence
-surface with references to saved artifacts. The local evidence panel reads the
-canonical dashboard directly. The A2UI browser renderer remains deferred because
-its evaluated dependency tree requires an unpatched version of Zod 3.
+The dashboard's `POST /surface` endpoint accepts a layout instruction for the
+current saved revision. A structured model call receives only component metadata
+and returns order and widths. The server validates the layout and compiles one
+A2UI 1.0 `createSurface` message. React validates the app catalog, resolves the
+component references against its loaded `DashboardView`, and displays a temporary
+preview. The saved revision and its report remain the source of evidence.
 
 ## Chart intervals
 

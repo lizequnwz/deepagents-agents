@@ -34,10 +34,9 @@ can provide context in either workspace. See the [user guide](doc/user/using-the
   review applies. Source refresh and new calculations use the existing specialists.
 - AG-UI events expose the public state of an existing run. Reconnect observes that
   run, while the application retains ownership of execution, reviews and persistence.
-  The application exports a bounded A2UI v0.9.1 surface with evidence references.
-  The local interface uses its existing React renderer. A maintained A2UI renderer
-  requires a supported dependency tree and browser verification before adoption.
-  Keep the existing application runtime. See the [architecture](doc/development/architecture.md).
+  The A2UI 1.0 layout preview uses component metadata from the current saved
+  dashboard revision. The React workspace renders its app catalog with saved
+  dashboard values. See the [architecture](doc/development/architecture.md).
 - Lead with the saved title and scope, compact metrics and a primary chart. Place
   supporting data and evidence afterward. Keep required reviews visible and preserve
   exact values and saved layout choices. See the [workspace design system](design-system/analytics-workspace/MASTER.md).

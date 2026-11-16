@@ -53,7 +53,7 @@ import type {
 } from "./types";
 
 type Tab = "dashboard" | "report" | "data";
-const API_CONTRACT_VERSION = 26;
+const API_CONTRACT_VERSION = 27;
 const ACTIVE = [
   "queued",
   "running",

@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { DashboardLayoutPreview } from "./DashboardLayoutPreview";
+import { DashboardWidget } from "./DashboardWidget";
 import EvidencePanel from "./EvidencePanel";
 import {
   ArrowDown,
@@ -15,14 +17,12 @@ import {
   PanelsTopLeft,
   X,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
 import { ChartEditor } from "./ChartEditor";
 import { FilterValueSearch } from "./FilterValueSearch";
 import { MetricFormatEditor } from "./MetricFormatEditor";
 import { api, post, message } from "./api";
 import {
   ChartFigure,
-  DataTable,
   Empty,
   Loading,
   Notice,
@@ -74,6 +74,10 @@ export default function DashboardPanel({
   const [addingFilter, setAddingFilter] = useState(false);
   const [drill, setDrill] = useState<DashboardComponent | null>(null);
   const [drillQuestion, setDrillQuestion] = useState("");
+  const [previewRevisionId, setPreviewRevisionId] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const previewButton = useRef<HTMLButtonElement>(null);
+  const restorePreviewFocus = useRef(false);
   const revision = dashboard?.revision;
   const mounted = useRef(true);
   const identity = `${threadId}:${revision?.revision_id ?? answer?.report?.report_id ?? ""}:${runId ?? ""}`;
@@ -114,7 +118,18 @@ export default function DashboardPanel({
     setAddingFilter(false);
     setDrill(null);
     setError("");
+    setPreviewRevisionId((openRevision) => openRevision === revision?.revision_id ? openRevision : null);
   }, [revision?.revision_id, answer?.report?.report_id]);
+  useEffect(() => {
+    if (previewRevisionId === null && restorePreviewFocus.current) {
+      restorePreviewFocus.current = false;
+      previewButton.current?.focus();
+    }
+  }, [previewRevisionId]);
+  function closePreview() {
+    restorePreviewFocus.current = true;
+    setPreviewRevisionId(null);
+  }
   async function perform(
     action: "filter" | "refresh" | "drill",
     extra: Record<string, unknown> = {},
@@ -253,13 +268,13 @@ export default function DashboardPanel({
   function renderComponent(component: DashboardComponent) {
     const definition = revision?.spec.components.find((item) => item.id === component.id);
     return (
-      <section
-        className={`dashboard-widget widget-${component.type} span-${editing ? spans[component.id] : (component.span ?? 1)}`}
+      <DashboardWidget
         key={component.id}
-      >
-        <div className="widget-heading">
-          <h3>{component.title}</h3>
-          {component.type !== "text" && (
+        component={component}
+        threadId={threadId}
+        span={editing ? spans[component.id] : component.span}
+        headingAction={
+          component.type !== "text" && (
             <button
               className="widget-action"
               aria-label={`Investigate ${component.title || component.id}`}
@@ -272,80 +287,53 @@ export default function DashboardPanel({
               <Search size={15} aria-hidden="true" />
               <span className="widget-action-label">Investigate</span>
             </button>
-          )}
-        </div>
-        {component.type === "metric" ? (
-          <>
-            <div className="metric-value">
-              {component.formatted_value ?? valueText(component.value)}
-            </div>
-            {definition?.type === "metric" && definition.metric.number_format !== undefined && (
-              <MetricFormatEditor key={`${revision?.revision_id}:${component.id}`} title={component.title}
-                format={definition.metric.number_format} disabled={disabled}
-                onSave={(format) => void saveMetricFormat(component.id, format)} />
-            )}
-            {component.body && (
-              <p className="muted small">{component.body}</p>
-            )}
-          </>
-        ) : component.type === "chart" ? (
-          component.chart_id || component.figure ? (
-            <ChartFigure
-              key={component.chart_id ?? component.result_id ?? component.id}
-              threadId={threadId}
-              chartId={component.chart_id ?? undefined}
-              figure={component.figure ?? undefined}
-              title={component.title}
-              resultId={component.analysis_result_id ?? component.result_id ?? undefined}
-              selectionFields={component.selection_fields}
-              interactionDisabled={disabled}
-              onInvestigate={(selection, intent) => void perform("drill", {
-                component_id: component.id,
-                selection,
-                question: intent === "explain"
-                  ? `Explain the selected ${selection.column} observations within the applied dashboard scope. State supported patterns and limitations.`
-                  : `Compare the selected ${selection.column} values with the other values of that field within the applied dashboard scope. State the comparison population and units.`,
-              })}
-            />
-          ) : (
-            <Empty title="No data for this selection">
-              Adjust the filters to see a chart. The previous chart is
-              preserved in its earlier revision.
-            </Empty>
           )
-        ) : component.type === "table" ? (
-          <>
-            <DataTable
-              columns={component.columns ?? undefined}
-              rows={component.rows ?? []}
+        }
+        metricEditor={
+          definition?.type === "metric" && definition.metric.number_format !== undefined && (
+            <MetricFormatEditor
+              key={`${revision?.revision_id}:${component.id}`}
+              title={component.title}
+              format={definition.metric.number_format}
+              disabled={disabled}
+              onSave={(format) => void saveMetricFormat(component.id, format)}
             />
-            <p className="small muted">
-              Preview: at most 10 rows
-              {component.row_count != null
-                ? ` of ${component.row_count.toLocaleString()}`
-                : ""}
-              .
-            </p>
-          </>
-        ) : (
-          <div className="markdown">
-            <ReactMarkdown>{component.body ?? ""}</ReactMarkdown>
-          </div>
-        )}
-        {component.warnings?.map((warning, i) => (
-          <p className="small warning-text" key={i}>
-            {warning}
-          </p>
-        ))}
-        {component.notes?.map((note, i) => (
-          <p className="small muted" key={`note-${i}`}>{note}</p>
-        ))}
-      </section>
+          )
+        }
+        chartControls={{
+          resultId: component.analysis_result_id ?? component.result_id ?? undefined,
+          selectionFields: component.selection_fields,
+          interactionDisabled: disabled,
+          onInvestigate: (selection, intent) => void perform("drill", {
+            component_id: component.id,
+            selection,
+            question: intent === "explain"
+              ? `Explain the selected ${selection.column} observations within the applied dashboard scope. State supported patterns and limitations.`
+              : `Compare the selected ${selection.column} values with the other values of that field within the applied dashboard scope. State the comparison population and units.`,
+          }),
+        }}
+      />
+    );
+  }
+  if (dashboard && revision?.report_id && previewRevisionId === revision.revision_id) {
+    return (
+      <DashboardLayoutPreview
+        key={`${threadId}:${revision.revision_id}`}
+        threadId={threadId}
+        dashboard={dashboard}
+        onClose={closePreview}
+        onFailure={(description, stale) => {
+          setPreviewError(description);
+          closePreview();
+          if (stale) onReload();
+        }}
+      />
     );
   }
   return (
     <div className="dashboard-panel">
       {error && <Notice error>{error}</Notice>}
+      {previewError && <Notice error>{previewError}</Notice>}
       {dashboard && revision ? (
         <>
           <div className="canvas-heading dashboard-heading">
@@ -366,6 +354,19 @@ export default function DashboardPanel({
               {description.length > 220 && <details className="dashboard-scope"><summary>Scope and method</summary><p>{description}</p></details>}
             </div>
             <div className="button-group">
+              {revision.report_id && (
+                <button
+                  ref={previewButton}
+                  type="button"
+                  onClick={() => {
+                    setPreviewError("");
+                    setPreviewRevisionId(revision.revision_id);
+                  }}
+                >
+                  <LayoutDashboard size={15} aria-hidden="true" />
+                  Preview layout
+                </button>
+              )}
               <button disabled={disabled} onClick={() => setEditing(!editing)}>
                 <Pencil size={15} aria-hidden="true" />
                 Edit view

@@ -1,112 +1,246 @@
-"""A2UI surfaces contain saved evidence references, never generated values."""
+"""A2UI layouts reference the canonical widgets of one saved revision."""
 
 import json
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
+from referencing import Registry, Resource
 
+from data_analytics_agent.dashboard.schemas import ChartComponent, DashboardRevision
 from data_analytics_agent.dashboard.surfaces import (
     ANALYTICAL_CATALOG_ID,
     AnalyticalSurface,
+    SurfaceLayout,
     compile_dashboard_surface,
 )
-from tests.test_dashboards import dashboard as dashboard
 
 
-def test_surface_compiles_only_current_saved_references(dashboard):
-    w = dashboard
-    view = w.service.view(w.revision.dashboard_id, w.thread, source_id="test")
-    surface = compile_dashboard_surface(view)
-    payload = surface.model_dump(mode="json")
-    assert payload["revision_id"] == w.revision.revision_id
-    assert payload["messages"][0] == {
-        "version": "v0.9.1",
-        "createSurface": {
-            "surfaceId": surface.surface_id,
-            "catalogId": ANALYTICAL_CATALOG_ID,
-            "sendDataModel": False,
-        },
-    }
-    components = payload["messages"][1]["updateComponents"]["components"]
-    root, metric, chart, table, *evidence_refs = components
-    evidence = next(item for item in evidence_refs if item["resultId"] == w.dataset.result_id)
-    assert root == {
-        "id": "root",
-        "component": "EvidencePanel",
-        "children": [component["id"] for component in components[1:]],
-    }
-    assert (metric["component"], metric["componentId"], metric["resultId"]) == (
-        "MetricRef", "sales", w.dataset.result_id,
+@pytest.fixture
+def revision():
+    return DashboardRevision.model_validate(
+        {
+            "dashboard_id": "sales-dashboard",
+            "revision_id": "sales-revision",
+            "version": 1,
+            "thread_id": "sales-thread",
+            "source_id": "sales-source",
+            "run_id": "sales-run",
+            "report_id": "sales-report",
+            "question": "Analyze sales",
+            "created_at": datetime(2026, 1, 1, tzinfo=UTC),
+            "spec": {
+                "title": "Sales dashboard",
+                "components": [
+                    {
+                        "id": "total-sales",
+                        "type": "metric",
+                        "metric": {
+                            "label": "Total sales",
+                            "result_id": "private-result",
+                            "column": "sales",
+                        },
+                    },
+                    {"id": "trend", "type": "chart", "chart_id": "private-line"},
+                    {
+                        "id": "rank",
+                        "type": "chart",
+                        "chart_id": "private-bar",
+                        "span": 3,
+                    },
+                    {"id": "detail", "type": "table", "result_id": "private-result"},
+                    {"id": "scope", "type": "text", "body": "Private narrative"},
+                ],
+            },
+        }
     )
-    assert chart["component"] == "ChartRef"
-    assert table["component"] == "TableRef"
-    assert evidence["inspect"]["event"] == {
-        "name": "inspect_evidence",
-        "context": {
-            "resultId": w.dataset.result_id,
-            "revisionId": w.revision.revision_id,
-        },
+
+
+def test_default_surface_compiles_exactly_one_reference_only_a2ui_message(revision):
+    surface = compile_dashboard_surface(revision)
+    payload = surface.model_dump(mode="json")
+    assert payload == {
+        "dashboard_id": "sales-dashboard",
+        "revision_id": "sales-revision",
+        "messages": [
+            {
+                "version": "1.0",
+                "createSurface": {
+                    "surfaceId": "dashboard-sales-revision",
+                    "catalogId": ANALYTICAL_CATALOG_ID,
+                    "sendDataModel": False,
+                    "components": [
+                        {
+                            "id": "root",
+                            "component": "DashboardGrid",
+                            "children": [f"widget_{i}" for i in range(5)],
+                        },
+                        {
+                            "id": "widget_0",
+                            "component": "MetricRef",
+                            "componentId": "total-sales",
+                            "span": 1,
+                        },
+                        {
+                            "id": "widget_1",
+                            "component": "ChartRef",
+                            "componentId": "trend",
+                            "span": 2,
+                        },
+                        {
+                            "id": "widget_2",
+                            "component": "ChartRef",
+                            "componentId": "rank",
+                            "span": 3,
+                        },
+                        {
+                            "id": "widget_3",
+                            "component": "TableRef",
+                            "componentId": "detail",
+                            "span": 3,
+                        },
+                        {
+                            "id": "widget_4",
+                            "component": "NoteRef",
+                            "componentId": "scope",
+                            "span": 3,
+                        },
+                    ],
+                },
+            }
+        ],
     }
-    encoded = json.dumps(payload)
-    for forbidden in ('"value"', '"formatted_value"', '"rows"', '"figure"', '"body"'):
-        assert forbidden not in encoded
-    assert compile_dashboard_surface(view) == surface
+    assert compile_dashboard_surface(revision) == surface
     assert AnalyticalSurface.model_validate(payload) == surface
 
 
-@pytest.mark.parametrize("change", ["missing", "duplicate", "type", "result", "chart"])
-def test_surface_rejects_inconsistent_resolved_evidence(dashboard, change):
-    w = dashboard
-    view = w.service.view(w.revision.dashboard_id, w.thread, source_id="test")
-    components = list(view.components)
+def test_generated_surface_orders_existing_widgets_and_applies_only_spans(revision):
+    saved_spec = revision.spec.model_dump()
+    layout = SurfaceLayout.model_validate(
+        {
+            "components": [
+                {"component_id": "rank", "span": 2},
+                {"component_id": "total-sales", "span": 3},
+                {"component_id": "scope", "span": 1},
+                {"component_id": "trend", "span": 2},
+                {"component_id": "detail", "span": 3},
+            ]
+        }
+    )
+    root, *widgets = (
+        compile_dashboard_surface(revision, layout).messages[0].createSurface.components
+    )
+    assert root.children == ["widget_2", "widget_0", "widget_4", "widget_1", "widget_3"]
+    assert [widget.componentId for widget in widgets] == [
+        item.component_id for item in layout.components
+    ]
+    assert [widget.span for widget in widgets] == [2, 3, 1, 2, 3]
+    assert revision.spec.model_dump() == saved_spec
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "unknown", "extra"])
+def test_layout_must_be_an_exact_permutation(revision, change):
+    items = [
+        {"component_id": item.id, "span": item.span}
+        for item in revision.spec.components
+    ]
     if change == "missing":
-        components.pop()
+        items.pop()
     elif change == "duplicate":
-        components.append(components[0])
-    elif change == "type":
-        components[0] = components[0].model_copy(update={"type": "table"})
-    elif change == "result":
-        components[0] = components[0].model_copy(update={"result_id": "other-result"})
+        items[-1] = items[0]
+    elif change == "unknown":
+        items[-1] = {"component_id": "foreign", "span": 1}
     else:
-        components[1] = components[1].model_copy(update={"chart_id": "other-chart"})
-    with pytest.raises(ValueError, match="saved"):
-        compile_dashboard_surface(view.model_copy(update={"components": components}))
+        items.append({"component_id": "foreign", "span": 1})
+    layout = SurfaceLayout.model_validate({"components": items})
+    with pytest.raises(ValueError, match="each saved dashboard component exactly once"):
+        compile_dashboard_surface(revision, layout)
 
 
-def test_surface_contract_rejects_executable_or_inline_data(dashboard):
-    w = dashboard
-    view = w.service.view(w.revision.dashboard_id, w.thread, source_id="test")
-    payload = compile_dashboard_surface(view).model_dump(mode="json")
-    payload["messages"][1]["updateComponents"]["components"][1]["value"] = 999_999
+@pytest.mark.parametrize("span", [0, 4, "1", 1.0, True])
+def test_layout_spans_are_strict_integers(span):
+    with pytest.raises(ValidationError):
+        SurfaceLayout.model_validate(
+            {"components": [{"component_id": "trend", "span": span}]}
+        )
+
+
+@pytest.mark.parametrize("field", ["value", "result_id", "chart_id", "action", "url"])
+def test_layout_rejects_fields_that_change_widget_meaning(field):
+    with pytest.raises(ValidationError):
+        SurfaceLayout.model_validate(
+            {"components": [{"component_id": "trend", "span": 2, field: "unexpected"}]}
+        )
+
+
+def test_layout_enforces_exact_ids_and_component_limits():
+    item = {"component_id": "trend", "span": 2}
+    for components in ([], [item] * 61, [{**item, "component_id": " trend "}]):
+        with pytest.raises(ValidationError):
+            SurfaceLayout.model_validate({"components": components})
+
+
+def test_wire_rejects_inline_data_and_unregistered_components(revision):
+    payload = compile_dashboard_surface(revision).model_dump(mode="json")
+    message = payload["messages"][0]
+    message["createSurface"]["dataModel"] = {"value": 999}
     with pytest.raises(ValidationError):
         AnalyticalSurface.model_validate(payload)
-    payload = compile_dashboard_surface(view).model_dump(mode="json")
-    payload["messages"][1]["updateComponents"]["components"][1]["component"] = "HTML"
+    del message["createSurface"]["dataModel"]
+    message["createSurface"]["components"][1]["component"] = "HTML"
     with pytest.raises(ValidationError):
         AnalyticalSurface.model_validate(payload)
 
 
-def test_surface_keeps_explicit_empty_evidence(dashboard):
-    w = dashboard
-    empty = w.results.save(
-        columns=["region", "day", "sales"], rows=[],
-        thread_id=w.thread, source_id="test", executed_sql="SELECT * FROM facts WHERE FALSE",
+def test_empty_chart_keeps_same_widget_reference(revision):
+    original = compile_dashboard_surface(revision)
+    spec = revision.spec.model_copy(deep=True)
+    spec.components[1] = ChartComponent(id="trend", empty_result_id="empty")
+    assert (
+        compile_dashboard_surface(revision.model_copy(update={"spec": spec}))
+        == original
     )
-    view = w.service.view(w.revision.dashboard_id, w.thread, source_id="test")
-    declaration = view.revision.spec.components[1].model_copy(
-        update={"chart_id": None, "empty_result_id": empty.result_id}
+
+
+@pytest.fixture
+def catalog():
+    catalog_path = (
+        Path(__file__).parents[1] / "data_analytics_agent/dashboard/a2ui_catalog.json"
     )
-    revision = view.revision.model_copy(update={
-        "spec": view.revision.spec.model_copy(update={
-            "components": [view.revision.spec.components[0], declaration, view.revision.spec.components[2]]
-        })
-    })
-    empty_chart = view.components[1].model_copy(update={
-        "chart_id": None, "result_id": empty.result_id,
-        "analysis_result_id": empty.result_id, "figure": None, "row_count": 0,
-    })
-    surface = compile_dashboard_surface(view.model_copy(update={
-        "revision": revision, "components": [view.components[0], empty_chart, view.components[2]]
-    }))
-    chart = surface.messages[1].updateComponents.components[2]
-    assert chart.component == "ChartRef" and chart.resultId == empty.result_id
+    return json.loads(catalog_path.read_text(encoding="utf-8"))
+
+
+def test_compiler_components_match_a2ui_catalog(revision, catalog):
+    message = compile_dashboard_surface(revision).model_dump(mode="json")["messages"][0]
+    assert catalog["protocolVersion"] == message["version"]
+    assert catalog["catalogId"] == message["createSurface"]["catalogId"]
+    validator = Draft202012Validator({**catalog, "$ref": "#/$defs/anyComponent"})
+    grid, *widgets = message["createSurface"]["components"]
+    for component in (grid, *widgets):
+        validator.validate(component)
+    assert catalog["components"][grid["component"]]["allowedParents"] == ["Surface"]
+    assert set(catalog["components"][grid["component"]]["allowedChildren"]) == {
+        widget["component"] for widget in widgets
+    }
+
+
+def test_message_matches_the_official_a2ui_v1_create_surface_schema(revision, catalog):
+    schema_path = Path(__file__).parent / "fixtures/a2ui/create_surface_v1.json"
+    wire_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    registry = Registry().with_resource(
+        "https://a2ui.org/specification/v1_0/catalog.json",
+        Resource.from_contents(catalog),
+    )
+    validator = Draft202012Validator(wire_schema, registry=registry)
+    [message] = compile_dashboard_surface(revision).model_dump(mode="json")["messages"]
+    validator.validate(message)
+
+    assert not validator.is_valid({**message, "version": "v1.0"})
+    assert not validator.is_valid(
+        {
+            **message,
+            "createSurface": {**message["createSurface"], "theme": {}},
+        }
+    )

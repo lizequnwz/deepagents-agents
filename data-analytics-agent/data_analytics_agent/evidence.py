@@ -33,7 +33,7 @@ class EvidenceResolver:
                 self.result(result_id)
         return self.analyses[key]
 
-    def chart(self, key):
+    def chart_spec(self, key) -> ChartSpec:
         if key not in self.charts:
             item = self.runs.storage.get("charts", key, dict)
             if (
@@ -44,7 +44,10 @@ class EvidenceResolver:
                 raise StoreNotFound(
                     f"Unknown or out-of-scope chart {key}; use list_conversation_charts."
                 )
-            chart = ChartSpec.model_validate(item["spec"])
-            self.charts[key] = chart
-            self.result(chart.result_id)
+            self.charts[key] = ChartSpec.model_validate(item["spec"])
         return self.charts[key]
+
+    def chart(self, key):
+        chart = self.chart_spec(key)
+        self.result(chart.result_id)
+        return chart

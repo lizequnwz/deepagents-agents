@@ -375,6 +375,40 @@ class FixtureStream:
         return {"structured_response": self.response}
 
 
+class FixtureLayoutModel:
+    """Return a known layout over the real metadata-only prompt."""
+
+    def with_structured_output(self, _schema, *, method):
+        if method != "function_calling":
+            raise ValueError("Expected a structured layout request.")
+        return self
+
+    async def ainvoke(self, messages):
+        prompt = json.loads(messages[-1].content)
+        if set(prompt) != {"instruction", "components"}:
+            raise ValueError("The browser fixture may receive only layout metadata.")
+        metrics_first = prompt["instruction"] == "Lead with metrics and widen the table."
+        ordered = (
+            sorted(prompt["components"], key=lambda item: item["type"] != "metric")
+            if metrics_first
+            else reversed(prompt["components"])
+        )
+        spans = {"table": 3, "chart": 2} if metrics_first else {"chart": 2}
+        components = []
+        for item in ordered:
+            if set(item) != {"component_id", "type", "label", "span"}:
+                raise ValueError(
+                    "The browser fixture may receive only component metadata."
+                )
+            components.append(
+                {
+                    "component_id": item["component_id"],
+                    "span": spans.get(item["type"], 1),
+                }
+            )
+        return {"components": components}
+
+
 class FixtureAgent:
     """Exercise the normal run manager with deterministic tool artifacts."""
 
@@ -434,7 +468,9 @@ class FixtureAgent:
         return FixtureStream()
 
 
-def seed_services(storage: Path, frontend_root: Path | None = None):
+def seed_services(
+    storage: Path, frontend_root: Path | None = None, *, layout_fixtures: bool = False
+):
     from data_analytics_agent.api import Services
     from data_analytics_agent.schemas import (
         ApprovalAction,
@@ -632,6 +668,18 @@ def seed_services(storage: Path, frontend_root: Path | None = None):
         },
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if layout_fixtures:
+        empty_question = "Show the empty monthly sales selection"
+        empty_run = services.runs.create(thread_id, "ui_sales", empty_question)
+        services.conversations.begin_run(thread_id, empty_run)
+        empty_answer, empty_result, _ = save_sales_answer(services, empty_run, rows=[])
+        services.runs.complete(empty_run, empty_answer)
+        services.conversations.complete_run(
+            thread_id,
+            empty_run,
+            ChatTurn(run_id=empty_run, user_message=empty_question, answer=empty_answer),
+        )
+        manifest.update(empty_run_id=empty_run, empty_result_id=empty_result.result_id)
     (storage / "ui-manifest.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"
     )
@@ -643,6 +691,7 @@ def main():
     parser.add_argument("--storage", type=Path, required=True)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--frontend-root", type=Path)
+    parser.add_argument("--layout-fixtures", action="store_true")
     args = parser.parse_args()
     args.storage.mkdir(parents=True, exist_ok=True)
     os.environ["ANALYTICS_STORAGE_DIR"] = str(args.storage)
@@ -655,9 +704,14 @@ def main():
     from data_analytics_agent import api
     import uvicorn
 
-    services, manifest = seed_services(args.storage, args.frontend_root)
     from langchain_core.runnables import RunnableLambda
+
     from data_analytics_agent import transcription
+    from data_analytics_agent.dashboard import layout
+
+    services, manifest = seed_services(
+        args.storage, args.frontend_root, layout_fixtures=args.layout_fixtures
+    )
 
     async def fixture_select_source(_settings, question, candidates):
         if question == "Show activity":
@@ -680,6 +734,7 @@ def main():
 
     transcription.whisper_transcriber = RunnableLambda(fixture_transcription)
     api.select_source = fixture_select_source
+    layout._build_chat_model = lambda _settings: FixtureLayoutModel()
     print(
         json.dumps(
             {"fixture_manifest": str(args.storage / "ui-manifest.json"), **manifest}

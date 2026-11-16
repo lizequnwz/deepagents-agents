@@ -5,6 +5,11 @@ from uuid import uuid4
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from pydantic import Field
 
+from data_analytics_agent.dashboard.layout import (
+    DashboardLayoutUnavailable,
+    InvalidDashboardLayout,
+    generate_dashboard_layout,
+)
 from data_analytics_agent.dashboard.presentation import (
     DashboardPresentationEdit,
     DashboardPresentationRenderError,
@@ -34,6 +39,11 @@ class CreateDashboardRequest(DashboardModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     spec: DashboardSpec | None = None
     filters: list[DashboardFilter] | None = None
+
+
+class PreviewLayoutRequest(DashboardModel):
+    expected_revision: str = Field(min_length=1, max_length=100)
+    instruction: str = Field(min_length=1, max_length=500)
 
 
 def dashboard_router(services) -> APIRouter:
@@ -104,12 +114,48 @@ def dashboard_router(services) -> APIRouter:
         item = conversation(thread_id)
         return service.view(dashboard_id, thread_id, source_id=item.source_id)
 
-    @router.get("/{dashboard_id}/surface", response_model=AnalyticalSurface)
-    def dashboard_surface(thread_id: str, dashboard_id: str):
-        item = conversation(thread_id)
-        return compile_dashboard_surface(
-            service.view(dashboard_id, thread_id, source_id=item.source_id)
-        )
+    @router.post("/{dashboard_id}/surface", response_model=AnalyticalSurface)
+    async def dashboard_surface(
+        thread_id: str, dashboard_id: str, request: PreviewLayoutRequest
+    ):
+        def current_revision():
+            item = conversation(thread_id)
+            revision = services.dashboards.get(
+                dashboard_id, thread_id, source_id=item.source_id
+            )
+            if revision.revision_id != request.expected_revision:
+                raise HTTPException(
+                    409, "The dashboard changed. Open Preview layout again."
+                )
+            return revision
+
+        with services._lock:
+            revision = current_revision()
+            evidence = service._evidence(thread_id, revision.source_id)
+        try:
+            layout = await generate_dashboard_layout(
+                services.settings,
+                revision,
+                request.instruction,
+                chart_title=lambda chart_id: evidence.chart_spec(chart_id).title,
+            )
+        except DashboardLayoutUnavailable as exc:
+            raise HTTPException(
+                503, "Layout generation is unavailable. Try again."
+            ) from exc
+        except InvalidDashboardLayout as exc:
+            raise HTTPException(
+                502, "The model returned an invalid layout. Try again."
+            ) from exc
+
+        with services._lock:
+            current_revision()
+            try:
+                return compile_dashboard_surface(revision, layout)
+            except ValueError as exc:
+                raise HTTPException(
+                    502, "The model returned an invalid layout. Try again."
+                ) from exc
 
     @router.get("/{dashboard_id}/filters/{filter_id}/values")
     def filter_values(
