@@ -3,6 +3,7 @@
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
 from pydantic import Field
 
 from data_analytics_agent.dashboard.layout import (
@@ -129,15 +130,24 @@ def dashboard_router(services) -> APIRouter:
                 )
             return revision
 
-        with services._lock:
-            revision = current_revision()
-            evidence = service._evidence(thread_id, revision.source_id)
+        def snapshot():
+            with services._lock:
+                revision = current_revision()
+                evidence = service._evidence(thread_id, revision.source_id)
+                chart_titles = {
+                    component.chart_id: evidence.chart_spec(component.chart_id).title
+                    for component in revision.spec.components
+                    if component.type == "chart" and component.chart_id
+                }
+            return revision, chart_titles
+
+        revision, chart_titles = await run_in_threadpool(snapshot)
         try:
             layout = await generate_dashboard_layout(
                 services.settings,
                 revision,
                 request.instruction,
-                chart_title=lambda chart_id: evidence.chart_spec(chart_id).title,
+                chart_title=chart_titles.__getitem__,
             )
         except DashboardLayoutUnavailable as exc:
             raise HTTPException(
@@ -148,14 +158,17 @@ def dashboard_router(services) -> APIRouter:
                 502, "The model returned an invalid layout. Try again."
             ) from exc
 
-        with services._lock:
-            current_revision()
-            try:
-                return compile_dashboard_surface(revision, layout)
-            except ValueError as exc:
-                raise HTTPException(
-                    502, "The model returned an invalid layout. Try again."
-                ) from exc
+        def compile_current():
+            with services._lock:
+                current_revision()
+                try:
+                    return compile_dashboard_surface(revision, layout)
+                except ValueError as exc:
+                    raise HTTPException(
+                        502, "The model returned an invalid layout. Try again."
+                    ) from exc
+
+        return await run_in_threadpool(compile_current)
 
     @router.get("/{dashboard_id}/filters/{filter_id}/values")
     def filter_values(

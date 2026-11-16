@@ -132,8 +132,13 @@ export default function App() {
   const attachmentDraft = useRef<{ threadId: string; message: string } | null>(null);
   const loadGeneration = useRef(0);
   const newRuns = useRef(new Set<string>());
-  const selection = useRef({ threadId, dashboardId });
-  selection.current = { threadId, dashboardId };
+  const viewSelection = useMemo(() => ({ threadId, dashboardId }), [threadId, dashboardId]);
+  const selection = useRef(viewSelection);
+  selection.current = viewSelection;
+  const dashboardRequest = useRef<{
+    owner: typeof viewSelection;
+    controller: AbortController;
+  } | null>(null);
   const active = !!run && ACTIVE.includes(run.status);
   const awaitingDashboard =
     !!dashboardId && dashboard?.revision.dashboard_id !== dashboardId;
@@ -424,21 +429,36 @@ export default function App() {
       });
   }, [threadId]);
   const refreshDashboard = useCallback(async () => {
-    if (!threadId || !dashboardId) return;
-    const result = await api<Dashboard>(
-      `/api/conversations/${threadId}/dashboards/${dashboardId}`,
-    );
-    if (
-      selection.current.threadId === threadId &&
-      selection.current.dashboardId === dashboardId
-    )
-      setDashboard(result);
-  }, [threadId, dashboardId]);
+    const { threadId, dashboardId } = viewSelection;
+    if (!threadId || !dashboardId || selection.current !== viewSelection) return;
+    dashboardRequest.current?.controller.abort();
+    const request = { owner: viewSelection, controller: new AbortController() };
+    dashboardRequest.current = request;
+    const isCurrent = () =>
+      dashboardRequest.current === request &&
+      selection.current === viewSelection &&
+      !request.controller.signal.aborted;
+
+    try {
+      const result = await api<Dashboard>(
+        `/api/conversations/${threadId}/dashboards/${dashboardId}`,
+        { signal: request.controller.signal },
+      );
+      if (isCurrent()) setDashboard(result);
+    } catch (error) {
+      if (isCurrent()) throw error;
+    } finally {
+      if (dashboardRequest.current === request) dashboardRequest.current = null;
+    }
+  }, [viewSelection]);
   useEffect(() => {
     setDashboard(null);
-    if (threadId && dashboardId)
-      void refreshDashboard().catch((e) => setError(message(e)));
-  }, [threadId, dashboardId]);
+    void refreshDashboard().catch((e) => setError(message(e)));
+    return () => {
+      const pending = dashboardRequest.current;
+      if (pending?.owner === viewSelection) pending.controller.abort();
+    };
+  }, [refreshDashboard, viewSelection]);
   useEffect(() => {
     if (!tracking || !threadId) return;
     let cancelled = false;
@@ -533,7 +553,9 @@ export default function App() {
       chatEnd.current.scrollIntoView({ block: "nearest", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
   }, [conversation?.turns.length, run?.status]);
   const onSaved = (result: Dashboard) => {
-    if (selection.current.threadId !== threadId) return;
+    if (selection.current !== viewSelection) return;
+    const pending = dashboardRequest.current;
+    if (pending?.owner === viewSelection) pending.controller.abort();
     setDashboard(result);
     const revision = result.revision;
     setDashboardId(revision.dashboard_id);

@@ -110,7 +110,13 @@ sources:
 
 
 def save_sales_answer(
-    services, run_id: str, rows=None, *, action_payload=None, scenario=False
+    services,
+    run_id: str,
+    rows=None,
+    *,
+    action_payload=None,
+    scenario=False,
+    include_reference_chart=False,
 ):
     """Commit a real dataset, chart, published findings and HTML report."""
     from data_analytics_agent.presentation import resolve_answer
@@ -200,10 +206,12 @@ def save_sales_answer(
         dataset = services.results.get(result["result_id"], run.thread_id)
     output = {"chart": {"chart_id": None}}
     chart_id = None
+    chart_ids = []
     if dataset.row_count:
-        output = create_chart_tool(
+        save_chart = create_chart_tool(
             services.results, services.runs, source_id=run.source_id
-        ).func(
+        ).func
+        output = save_chart(
             spec=ChartRequest(
                 result_id=dataset.result_id,
                 chart_type="line",
@@ -228,6 +236,26 @@ def save_sales_answer(
         if not output.get("ok"):
             raise RuntimeError(output)
         chart_id = output["chart"]["chart_id"]
+        chart_ids.append(chart_id)
+        if include_reference_chart:
+            reference_chart = save_chart(
+                spec=ChartRequest(
+                    result_id=dataset.result_id,
+                    chart_type="bar",
+                    title="Sales comparison by region",
+                    x="region",
+                    y=["sales"],
+                    color="month",
+                    orientation="horizontal",
+                ),
+                runtime=SimpleNamespace(
+                    state=runtime.state,
+                    tool_call_id=f"ui-reference-chart-{run_id}",
+                ),
+            )
+            if not reference_chart.get("ok"):
+                raise RuntimeError(reference_chart)
+            chart_ids.append(reference_chart["chart_id"])
     response = CoordinatorResponse(
         answer=(
             "The saved evidence contains monthly sales by region. Values use source units. Source completeness is unknown."
@@ -235,7 +263,7 @@ def save_sales_answer(
             else "No rows match the declared filters. Source completeness is unknown."
         ),
         result_ids=[dataset.result_id],
-        chart_ids=[chart_id] if chart_id else [],
+        chart_ids=chart_ids,
         assumptions=["Source completeness is unknown."],
     )
     findings = resolve_answer(
@@ -512,7 +540,9 @@ def seed_services(
     thread_id = services.conversations.create("ui_sales")
     run_id = services.runs.create(thread_id, "ui_sales", "Show monthly sales by region")
     services.conversations.begin_run(thread_id, run_id)
-    answer, dataset, chart = save_sales_answer(services, run_id)
+    answer, dataset, chart = save_sales_answer(
+        services, run_id, include_reference_chart=layout_fixtures
+    )
     services.runs.complete(run_id, answer)
     services.conversations.complete_run(
         thread_id,
@@ -679,7 +709,11 @@ def seed_services(
             empty_run,
             ChatTurn(run_id=empty_run, user_message=empty_question, answer=empty_answer),
         )
-        manifest.update(empty_run_id=empty_run, empty_result_id=empty_result.result_id)
+        manifest.update(
+            empty_run_id=empty_run,
+            empty_result_id=empty_result.result_id,
+            reference_chart_id=answer.charts[1].chart_id,
+        )
     (storage / "ui-manifest.json").write_text(
         json.dumps(manifest, indent=2), encoding="utf-8"
     )

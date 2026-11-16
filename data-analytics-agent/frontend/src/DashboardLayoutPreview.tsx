@@ -73,6 +73,12 @@ export function DashboardLayoutPreview({
         <div>
           <h2 ref={heading} tabIndex={-1}>Preview dashboard layout</h2>
           <p className="muted">{revision.spec.title} · Version {revision.version}</p>
+          {revision.spec.description && (
+            <details className="dashboard-scope">
+              <summary>Scope and method</summary>
+              <p>{revision.spec.description}</p>
+            </details>
+          )}
         </div>
         <button type="button" onClick={() => {
           controller.current?.abort();
@@ -81,7 +87,7 @@ export function DashboardLayoutPreview({
           <ArrowLeft size={15} aria-hidden="true" /> Back to dashboard
         </button>
       </div>
-      <form className="view-editor" onSubmit={(event) => void generate(event)}>
+      <form className="view-editor" aria-busy={working} onSubmit={(event) => void generate(event)}>
         <label>
           Layout instructions
           <textarea
@@ -89,11 +95,16 @@ export function DashboardLayoutPreview({
             onChange={(event) => setInstruction(event.target.value)}
             placeholder="Put the sales chart first and make the table full width."
             maxLength={500}
-            disabled={working}
+            readOnly={working}
             required
           />
         </label>
-        <button className="primary" type="submit" disabled={working || !instruction.trim()}>
+        <button
+          className="primary"
+          type="submit"
+          disabled={!instruction.trim()}
+          aria-disabled={working || undefined}
+        >
           Generate preview
         </button>
       </form>

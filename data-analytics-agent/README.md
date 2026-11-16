@@ -30,7 +30,7 @@ yourself. You can also upload a CSV, Parquet or Excel file and review its schema
 The included SQLite sources use `data_sources.yaml`. See
 [adding sources](doc/development/adding-data-sources.md) to connect your own data.
 
-The current API contract is **26**. Restart both services together after upgrading.
+The current API contract is **27**. Restart both services together after upgrading.
 The changes since contract 24 keep the same saved history format. For older
 incompatible history, use a fresh `ANALYTICS_STORAGE_DIR` and preserve needed
 artifacts separately.
@@ -70,6 +70,9 @@ saved-data follow-ups, a sample upload, and run-control checks.
 - In React, **Save view** changes title, panel order/width and draft selections without a
   model or source query. Applied filters remain distinct from draft selections.
   Stale requests are rejected and repeated action requests resolve to their run.
+- On a saved React dashboard, select **Preview layout** to try a new panel order
+  and width using the saved data. Select **Back to dashboard** to return to the
+  saved layout.
 - To use updated file data, attach and review the new version; earlier snapshots
   remain available. Warehouse refresh runs through the SQL specialist.
 - Forecast evaluations save predictions, baseline/candidate MAE and RMSE,

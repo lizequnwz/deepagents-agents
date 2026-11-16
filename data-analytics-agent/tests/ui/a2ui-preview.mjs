@@ -43,7 +43,10 @@ async function evidence(scope) {
     elements.every(element => Boolean(element.data?.length))
   )).toBe(true);
   const traces = await plots.evaluateAll(elements =>
-    elements.map(element => element.data.map(({ name, x, y }) => ({ name, x, y })))
+    Object.fromEntries(elements.map(element => [
+      element.closest('.widget-chart').querySelector('.widget-heading h3').textContent,
+      element.data.map(({ type, name, x, y }) => ({ type, name, x, y })),
+    ]))
   );
   return {
     metrics: (await scope.locator('.widget-metric > .metric-value').allTextContents()).sort(),
@@ -69,10 +72,14 @@ try {
   await waitReady(api);
   const manifest = JSON.parse(fs.readFileSync(path.join(storage, 'ui-manifest.json'), 'utf8'));
   const conversation = `/api/conversations/${manifest.thread_id}`;
+  const scopeDescription = `Monthly sales across both saved regions. Population identifier ${'P'.repeat(350)}.`;
+  const comparisonTitle = 'Sales comparison by region';
+  const trendTitle = 'Monthly sales by region';
   const board = await json(`${conversation}/dashboards`, {
     run_id: manifest.run_id, request_id: 'a2ui-preview-fixture',
     spec: {
       title: 'Saved sales dashboard',
+      description: scopeDescription,
       components: [
         { id: 'sales', type: 'metric', metric: {
           label: 'Observed sales', result_id: manifest.result_id, column: 'sales',
@@ -83,7 +90,7 @@ try {
           number_format: '.2f', suffix: ' source units',
         } },
         { id: 'trend', type: 'chart', chart_id: manifest.chart_id },
-        { id: 'reference-trend', type: 'chart', chart_id: manifest.chart_id, span: 3 },
+        { id: 'reference-trend', type: 'chart', chart_id: manifest.reference_chart_id, span: 3 },
         { id: 'detail', type: 'table', title: 'Monthly sales rows', result_id: manifest.result_id },
         { id: 'notes', type: 'text', title: 'Scope note', body: 'Source completeness is unknown.' },
       ],
@@ -120,25 +127,50 @@ try {
   const input = page.getByRole('textbox', { name: 'Layout instructions', exact: true });
   const generate = page.getByRole('button', { name: 'Generate preview', exact: true });
   const preview = page.getByRole('region', { name: 'Dashboard layout preview', exact: true });
+  const savedDashboard = page.getByLabel('Saved dashboard', { exact: true });
   const originalEvidence = await evidence(page);
   expect(originalEvidence.metrics).toEqual(['100.00 source units', '120.00 source units']);
+  expect(Object.keys(originalEvidence.traces).sort()).toEqual([trendTitle, comparisonTitle].sort());
+  expect(originalEvidence.traces[trendTitle]).not.toEqual(originalEvidence.traces[comparisonTitle]);
   const beforeOpen = requests.length;
   await open.press('Enter');
   await expect(page.getByRole('heading', { name: 'Preview dashboard layout', exact: true })).toBeFocused();
   expect(requests.slice(beforeOpen)).toHaveLength(0);
+  await page.getByText('Scope and method', { exact: true }).click();
+  await expect(page.getByText(scopeDescription, { exact: true })).toBeVisible();
   await input.fill('Lead with the scope and table.');
   await input.press('Tab');
   await expect(generate).toBeFocused();
-  const generated = page.waitForResponse(response => response.url() === base + previewApi);
-  await generate.press('Enter');
-  const response = await generated;
+  let releaseGeneration;
+  const generationHeld = new Promise(resolve => { releaseGeneration = resolve; });
+  await page.route(base + previewApi, async route => {
+    const upstream = await route.fetch();
+    await generationHeld;
+    await route.fulfill({ response: upstream });
+  });
+  const [response] = await Promise.all([
+    page.waitForResponse(response => response.url() === base + previewApi),
+    (async () => {
+      try {
+        await generate.press('Enter');
+        await expect(page.getByText('Generating dashboard layout…', { exact: true })).toBeVisible();
+        await expect(generate).toHaveAttribute('aria-disabled', 'true');
+        await expect(generate).toBeFocused();
+        await page.keyboard.press('Enter');
+        expect(requests.slice(beforeOpen).filter(request => request.url() === base + previewApi)).toHaveLength(1);
+      } finally {
+        releaseGeneration();
+      }
+    })(),
+  ]);
+  await page.unroute(base + previewApi);
   expect(response.status()).toBe(200);
   expect(response.request().postDataJSON()).toEqual({
     expected_revision: board.revision.revision_id, instruction: 'Lead with the scope and table.',
   });
   await expect(preview).toBeVisible();
   await expect(preview.locator('.dashboard-widget h3')).toHaveText([
-    'Scope note', 'Monthly sales rows', 'Monthly sales by region', 'Monthly sales by region', 'Next month sales', 'Observed sales',
+    'Scope note', 'Monthly sales rows', comparisonTitle, trendTitle, 'Next month sales', 'Observed sales',
   ]);
   await expect(preview.locator('.widget-table.span-1')).toBeVisible();
   expect(await evidence(preview)).toEqual(originalEvidence);
@@ -146,7 +178,7 @@ try {
   expect(requests.slice(beforeOpen).map(request => [request.method(), request.url()])).toEqual([
     ['POST', base + previewApi],
   ]);
-  steps.push('Keyboard flow and multiple charts, metrics, table and note parity');
+  steps.push('Keyboard focus and duplicate-submit protection, saved scope and evidence parity');
 
   await input.fill('Lead with metrics and widen the table.');
   const regenerated = page.waitForResponse(result => result.url() === base + previewApi);
@@ -155,7 +187,7 @@ try {
   expect(updated.status()).toBe(200);
   expect(updated.request().postDataJSON().expected_revision).toBe(board.revision.revision_id);
   await expect(preview.locator('.dashboard-widget h3')).toHaveText([
-    'Observed sales', 'Next month sales', 'Monthly sales by region', 'Monthly sales by region', 'Monthly sales rows', 'Scope note',
+    'Observed sales', 'Next month sales', trendTitle, comparisonTitle, 'Monthly sales rows', 'Scope note',
   ]);
   await expect(preview.locator('.widget-table.span-3')).toBeVisible();
   expect(await evidence(preview)).toEqual(originalEvidence);
@@ -163,6 +195,7 @@ try {
 
   await page.setViewportSize({ width: 375, height: 812 });
   await expect(preview).toBeVisible();
+  await expect(page.getByText(scopeDescription, { exact: true })).toBeVisible();
   const bounds = await preview.locator('.dashboard-widget').evaluateAll(cards => cards.map(card => card.getBoundingClientRect().toJSON()));
   expect(bounds.every(card => card.left >= 0 && card.right <= 376)).toBe(true);
   expect(bounds.map(card => Math.round(card.left))).toEqual(Array(bounds.length).fill(Math.round(bounds[0].left)));
@@ -171,7 +204,7 @@ try {
   await back.press('Enter');
   await expect(open).toBeFocused();
   await expect(preview).toHaveCount(0);
-  steps.push('Phone reflow and focus restoration');
+  steps.push('Phone reflow with long saved scope text and focus restoration');
   await page.setViewportSize({ width: 1440, height: 1000 });
 
   const pattern = base + previewApi;
@@ -208,7 +241,7 @@ try {
     await generate.click();
     await expect(page.getByText('Generating dashboard layout…', { exact: true })).toBeVisible();
     await expect.poll(() => upstreamStatus).toBe(200);
-    await page.getByLabel('Saved dashboard', { exact: true }).selectOption(secondBoard.revision.dashboard_id);
+    await savedDashboard.selectOption(secondBoard.revision.dashboard_id);
     await expect(page.getByRole('heading', { name: 'Empty sales dashboard', exact: true })).toBeVisible();
     await expect(preview).toHaveCount(0);
     await open.click();
@@ -228,13 +261,61 @@ try {
   await expect(preview.locator('.js-plotly-plot')).toHaveCount(0);
   await expect(preview.getByText('This saved snapshot has no monthly sales rows.', { exact: true })).toBeVisible();
   await back.click();
-  await page.getByLabel('Saved dashboard', { exact: true }).selectOption(dashboardId);
+  await savedDashboard.selectOption(dashboardId);
   await expect(page.getByRole('heading', { name: 'Saved sales dashboard', exact: true })).toBeVisible();
   expect(await evidence(page)).toEqual(originalEvidence);
   expect((await json(conversation)).run_ids).toEqual(runsBefore);
   expect(await json(dashboardApi)).toEqual(board);
   expect(await json(secondDashboardApi)).toEqual(secondBoard);
   steps.push('Latest preview survives dashboard switching and renders an empty saved chart');
+
+  await savedDashboard.selectOption(secondBoard.revision.dashboard_id);
+  await expect(page.getByRole('heading', { name: 'Empty sales dashboard', exact: true })).toBeVisible();
+
+  let releaseOldView, finishOldRoute, oldRequest, oldRevision;
+  const oldViewHeld = new Promise(resolve => { releaseOldView = resolve; });
+  const oldRouteFinished = new Promise(resolve => { finishOldRoute = resolve; });
+  const viewUrl = base + dashboardApi;
+  const revisedTitle = 'Sales dashboard with the latest saved view';
+  await page.route(viewUrl, async route => {
+    if (oldRequest) {
+      await route.continue();
+      return;
+    }
+    oldRequest = route.request();
+    try {
+      const upstream = await route.fetch();
+      oldRevision = (await upstream.json()).revision.revision_id;
+      await oldViewHeld;
+      // Leaving a dashboard may cancel the old fetch before its response arrives.
+      await route.fulfill({ response: upstream }).catch(() => {});
+    } finally {
+      finishOldRoute();
+    }
+  });
+  try {
+    await savedDashboard.selectOption(dashboardId);
+    await expect.poll(() => oldRevision).toBe(board.revision.revision_id);
+    await savedDashboard.selectOption(secondBoard.revision.dashboard_id);
+    await expect(page.getByRole('heading', { name: 'Empty sales dashboard', exact: true })).toBeVisible();
+    await json(`${dashboardApi}/view`, {
+      expected_revision: board.revision.revision_id,
+      request_id: 'a2ui-dashboard-stale-view-fixture',
+      title: revisedTitle,
+    });
+    await savedDashboard.selectOption(dashboardId);
+    await expect(page.getByRole('heading', { name: revisedTitle, exact: true })).toBeVisible();
+  } finally {
+    releaseOldView();
+  }
+  await oldRouteFinished;
+  const oldResponse = await oldRequest.response();
+  await oldResponse?.finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.getByRole('heading', { name: revisedTitle, exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Saved sales dashboard', exact: true })).toHaveCount(0);
+  await page.unroute(viewUrl);
+  steps.push('Reopening the same dashboard keeps its newest saved revision after an older GET');
 } catch (error) {
   process.stderr.write(`${error.stack || error}\n`);
   process.exitCode = 1;

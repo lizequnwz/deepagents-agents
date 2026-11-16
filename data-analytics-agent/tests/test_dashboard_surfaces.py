@@ -9,10 +9,16 @@ from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 from referencing import Registry, Resource
 
-from data_analytics_agent.dashboard.schemas import ChartComponent, DashboardRevision
+from data_analytics_agent.dashboard.schemas import (
+    ChartComponent,
+    DashboardRevision,
+    DashboardSpec,
+    TextComponent,
+)
 from data_analytics_agent.dashboard.surfaces import (
     ANALYTICAL_CATALOG_ID,
     AnalyticalSurface,
+    LayoutItem,
     SurfaceLayout,
     compile_dashboard_surface,
 )
@@ -224,23 +230,65 @@ def test_compiler_components_match_a2ui_catalog(revision, catalog):
     assert set(catalog["components"][grid["component"]]["allowedChildren"]) == {
         widget["component"] for widget in widgets
     }
+    assert all(
+        catalog["components"][widget["component"]]["allowedParents"]
+        == ["DashboardGrid"]
+        for widget in widgets
+    )
 
 
-def test_message_matches_the_official_a2ui_v1_create_surface_schema(revision, catalog):
+@pytest.fixture
+def wire_validator(catalog):
     schema_path = Path(__file__).parent / "fixtures/a2ui/create_surface_v1.json"
     wire_schema = json.loads(schema_path.read_text(encoding="utf-8"))
     registry = Registry().with_resource(
         "https://a2ui.org/specification/v1_0/catalog.json",
         Resource.from_contents(catalog),
     )
-    validator = Draft202012Validator(wire_schema, registry=registry)
-    [message] = compile_dashboard_surface(revision).model_dump(mode="json")["messages"]
-    validator.validate(message)
+    return Draft202012Validator(wire_schema, registry=registry)
 
-    assert not validator.is_valid({**message, "version": "v1.0"})
-    assert not validator.is_valid(
+
+def test_message_matches_the_official_a2ui_v1_create_surface_schema(
+    revision, wire_validator
+):
+    [message] = compile_dashboard_surface(revision).model_dump(mode="json")["messages"]
+    wire_validator.validate(message)
+
+    assert not wire_validator.is_valid({**message, "version": "v1.0"})
+    assert not wire_validator.is_valid(
         {
             **message,
             "createSurface": {**message["createSurface"], "theme": {}},
         }
     )
+
+
+@pytest.mark.parametrize("widget_count", [1, 60])
+def test_surface_remains_conformant_at_widget_count_boundaries(
+    revision, wire_validator, widget_count
+):
+    spec = DashboardSpec(
+        title=revision.spec.title,
+        components=[
+            TextComponent(id=f"{index}-note", body="Saved scope note")
+            for index in range(widget_count)
+        ],
+    )
+    layout = SurfaceLayout(
+        components=[
+            LayoutItem(component_id=component.id, span=1 + index % 3)
+            for index, component in enumerate(reversed(spec.components))
+        ],
+    )
+    [message] = compile_dashboard_surface(
+        revision.model_copy(update={"spec": spec}), layout
+    ).model_dump(mode="json")["messages"]
+
+    wire_validator.validate(message)
+    root, *widgets = message["createSurface"]["components"]
+    order = range(widget_count - 1, -1, -1)
+    assert root["children"] == [f"widget_{index}" for index in order]
+    assert [widget["id"] for widget in widgets] == root["children"]
+    assert [widget["componentId"] for widget in widgets] == [
+        f"{index}-note" for index in order
+    ]

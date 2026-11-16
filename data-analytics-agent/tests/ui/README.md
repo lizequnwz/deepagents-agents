@@ -10,6 +10,7 @@ without sending requests to a model provider.
 npm --prefix frontend ci
 node tests/ui/stage.mjs --output /tmp/analytics-ui-stage
 node tests/ui/run.mjs --frontend-root /tmp/analytics-ui-stage/frontend
+node tests/ui/a2ui-preview.mjs --frontend-root /tmp/analytics-ui-stage/frontend
 node tests/ui/redesign.mjs --frontend-root /tmp/analytics-ui-stage/frontend
 node tests/ui/genbi-interactions.mjs --frontend-root /tmp/analytics-ui-stage/frontend
 node tests/ui/editorial.mjs --frontend-root /tmp/analytics-ui-stage/frontend
@@ -38,6 +39,10 @@ Excel table selection and review, document context, clarification, SQL/Python
 review, report/data downloads, narrow layouts, keyboard controls and dark theme.
 The native Streamlit journey opens the shared dashboard, applies its filter,
 refreshes evidence, saves/reopens a view and saves a completed report as a dashboard.
+
+The A2UI runner uses a scripted layout model to compare two layouts over the same
+saved evidence. It also checks keyboard focus, phone reflow, invalid responses,
+empty charts, and switching dashboards during a request.
 
 The voice test uses Chrome's fake microphone. It submits a real nonempty mono PCM
 WAV recording to the API, whose test-only transcription provider returns a known

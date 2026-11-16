@@ -3,7 +3,7 @@
 import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Event, RLock
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -227,3 +227,82 @@ def test_preview_rejects_revision_superseded_during_generation(preview_api):
         response = pending.result(timeout=5)
         assert response.status_code == 409, response.text
         assert client.get(endpoint).json()["revision"] == latest.json()["revision"]
+
+
+@pytest.mark.parametrize("phase", ["admission", "completion"])
+def test_contended_preview_lock_leaves_other_requests_responsive(
+    dashboard, preview_api, monkeypatch, phase
+):
+    services, _, _, invoke, endpoint, request = preview_api
+    lock = RLock()
+    waiting = Event()
+    model_started, release_model = Event(), Event()
+
+    class ObservableLock:
+        def __enter__(self):
+            waiting.set()
+            return lock.__enter__()
+
+        def __exit__(self, *exc_info):
+            return lock.__exit__(*exc_info)
+
+    async def generate(_messages):
+        model_started.set()
+        assert await asyncio.to_thread(release_model.wait, 5)
+        return invoke.return_value
+
+    monkeypatch.setattr(services, "_lock", ObservableLock())
+    invoke.side_effect = generate
+
+    with TestClient(create_app(services)) as client, ThreadPoolExecutor(2) as executor:
+        if phase == "completion":
+            pending = executor.submit(client.post, f"{endpoint}/surface", json=request)
+            assert model_started.wait(5)
+        else:
+            release_model.set()
+
+        with lock:
+            waiting.clear()
+            if phase == "admission":
+                pending = executor.submit(
+                    client.post, f"{endpoint}/surface", json=request
+                )
+            else:
+                release_model.set()
+            assert waiting.wait(5)
+            probe = executor.submit(
+                client.get, f"/api/conversations/{dashboard.thread}"
+            )
+            assert probe.result(timeout=2).status_code == 200
+
+        response = pending.result(timeout=5)
+        assert response.status_code == 200, response.text
+
+
+def test_blocked_model_setup_has_deadline_and_keeps_api_responsive(
+    dashboard, preview_api, monkeypatch
+):
+    services, factory, model, invoke, endpoint, request = preview_api
+    factory_started, release_factory = Event(), Event()
+
+    def slow_factory(_settings):
+        factory_started.set()
+        assert release_factory.wait(5)
+        return model
+
+    factory.side_effect = slow_factory
+    monkeypatch.setattr(layout, "_LAYOUT_TIMEOUT_SECONDS", 0.25)
+
+    with TestClient(create_app(services)) as client, ThreadPoolExecutor(2) as executor:
+        pending = executor.submit(client.post, f"{endpoint}/surface", json=request)
+        try:
+            assert factory_started.wait(5)
+            probe = executor.submit(
+                client.get, f"/api/conversations/{dashboard.thread}"
+            )
+            assert probe.result(timeout=2).status_code == 200
+            assert pending.result(timeout=2).status_code == 503
+        finally:
+            release_factory.set()
+
+    invoke.assert_not_awaited()

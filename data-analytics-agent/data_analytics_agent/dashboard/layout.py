@@ -67,18 +67,18 @@ async def generate_dashboard_layout(
             )
         ),
     ]
-    try:
-        model = _build_chat_model(settings)
+    async def invoke():
+        model = await asyncio.to_thread(_build_chat_model, settings)
         planner = model.with_structured_output(SurfaceLayout, method="function_calling")
-    except Exception as exc:
-        raise DashboardLayoutUnavailable from exc
+        try:
+            output = await planner.ainvoke(messages)
+            return SurfaceLayout.model_validate(output)
+        except (OutputParserException, ValidationError) as exc:
+            raise InvalidDashboardLayout from exc
 
     try:
-        output = await asyncio.wait_for(
-            planner.ainvoke(messages), timeout=_LAYOUT_TIMEOUT_SECONDS
-        )
-        return SurfaceLayout.model_validate(output)
-    except (OutputParserException, ValidationError) as exc:
-        raise InvalidDashboardLayout from exc
+        return await asyncio.wait_for(invoke(), timeout=_LAYOUT_TIMEOUT_SECONDS)
+    except InvalidDashboardLayout:
+        raise
     except Exception as exc:
         raise DashboardLayoutUnavailable from exc
