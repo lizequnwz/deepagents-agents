@@ -102,8 +102,8 @@ class ReportMetric(ReportingModel):
         max_length=20,
         description="One Python numeric format such as ,.2f or +,.2f; not Excel sections or D3 patterns.",
     )
-    prefix: str = Field(default="", max_length=20)
-    suffix: str = Field(default="", max_length=20)
+    prefix: str = Field(default="", max_length=64)
+    suffix: str = Field(default="", max_length=64)
     comparison: PeriodComparison | None = None
     context: str | None = Field(default=None, max_length=240)
 

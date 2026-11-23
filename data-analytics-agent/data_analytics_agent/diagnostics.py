@@ -191,13 +191,11 @@ class RunDiagnosticsCallback(BaseCallbackHandler):
         name = (serialized or {}).get("name") or kwargs.get("name") or "tool"
         agent = _agent_for_model_metadata(metadata)
         self._tools[str(run_id)] = (call_id, name, agent)
-        self.runs.start_tool_call(self.run_id, str(run_id), agent=agent)
-        self.runs.add_event(
+        self.runs.record_tool_start(
             self.run_id,
-            "tool",
-            name.replace("_", " ").capitalize(),
-            phase="started",
+            str(run_id),
             agent=agent,
+            label=name.replace("_", " ").capitalize(),
             tool=ActivityTool(
                 call_id=call_id,
                 invocation_id=str(run_id),
@@ -211,37 +209,23 @@ class RunDiagnosticsCallback(BaseCallbackHandler):
         if identity is None:
             return
         call_id, name, agent = identity
-        duration = self.runs.finish_tool_call(
-            self.run_id, str(run_id), agent=agent, failed=failed
-        )
         from data_analytics_agent.evaluation import tool_observation
 
         observation = tool_observation(name, output)
-        if observation is not None:
-            diagnostics = self.runs.diagnostics(self.run_id)
-            observation.update(
-                agent=agent,
-                duration_ms=duration,
-                active_ms=diagnostics.active_ms,
-                model_ms=diagnostics.model_ms,
-                input_tokens=diagnostics.tokens.input_tokens
-                if not diagnostics.token_usage_partial
-                else None,
-            )
-            self.runs.record_evaluation(self.run_id, observation)
-        self.runs.add_event(
+        self.runs.record_tool_finish(
             self.run_id,
-            "tool",
-            name.replace("_", " ").capitalize(),
-            phase=phase or ("failed" if failed else "completed"),
+            str(run_id),
             agent=agent,
-            duration_ms=duration,
+            label=name.replace("_", " ").capitalize(),
+            phase=phase or ("failed" if failed else "completed"),
+            failed=failed,
             tool=ActivityTool(
                 call_id=call_id,
                 invocation_id=str(run_id),
                 name=name,
                 output=_bounded_tool_value(output),
             ),
+            evaluation=observation,
         )
 
     def on_tool_end(self, output, *, run_id, **kwargs):

@@ -5,11 +5,12 @@ from uuid import uuid4
 from typing_extensions import NotRequired
 from langchain.agents.middleware import AgentMiddleware, AgentState, hook_config
 from langchain.agents.middleware.types import PrivateStateAttr
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
 
 class AssignmentState(AgentState):
     assignment_id: NotRequired[Annotated[str, PrivateStateAttr]]
+    finish_nudge_count: NotRequired[Annotated[int, PrivateStateAttr]]
 
 
 class AssignmentMiddleware(AgentMiddleware):
@@ -50,6 +51,38 @@ class AssignmentMiddleware(AgentMiddleware):
     @hook_config(can_jump_to=["end"])
     async def abefore_model(self, state, runtime):
         return self.before_model(state, runtime)
+
+    @hook_config(can_jump_to=["model"])
+    def after_model(self, state, runtime):
+        if self.specialist != "data-analysis":
+            return None
+        record = self.runs.assignment(state["run_id"], state["assignment_id"])
+        if record.completion is not None:
+            return None
+        if self.runs.analysis_exhausted_reason(state["run_id"]):
+            return None
+        if state.get("finish_nudge_count", 0) >= 1:
+            return None
+        messages = state.get("messages", [])
+        last = messages[-1] if messages else None
+        if isinstance(last, AIMessage) and not last.tool_calls:
+            return {
+                "messages": [
+                    HumanMessage(
+                        content=(
+                            "Call finish_analysis now with your outcome, answer, "
+                            "final_outputs, and final_result_ids so your findings are saved."
+                        )
+                    )
+                ],
+                "finish_nudge_count": 1,
+                "jump_to": "model",
+            }
+        return None
+
+    @hook_config(can_jump_to=["model"])
+    async def aafter_model(self, state, runtime):
+        return self.after_model(state, runtime)
 
     def after_agent(self, state, runtime):
         record = self.runs.assignment(state["run_id"], state["assignment_id"])
@@ -96,6 +129,7 @@ def record_dataset(runs, runtime, payload, label):
                 "columns": payload["columns"],
                 "row_count": payload["row_count"],
                 "truncated": payload["truncated"],
+                "sample_rows": list(payload.get("sample_rows") or [])[:5],
             },
         )
 

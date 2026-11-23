@@ -267,19 +267,25 @@ def validate_semantic_sql(query, catalog, *, metric_names=(), relationship_names
             continue
         transitions = {}
         joins = select.args.get("joins") or []
+        seen_aliases = [
+            alias for alias in scope.selected_sources if alias not in {j.this.alias_or_name for j in joins}
+        ]
         for join in joins:
             right = join.this.alias_or_name
             predicate = join.args.get("on")
+            using_cols = join.args.get("using") or []
             if (
                 predicate is None
+                and not using_cols
                 and join.args.get("kind") == "CROSS"
                 and all(
                     isinstance(source, Scope) and _scalar(source)
                     for _, source in scope.selected_sources.values()
                 )
             ):
+                seen_aliases.append(right)
                 continue
-            if predicate is None:
+            if predicate is None and not using_cols:
                 raise SQLValidationError(
                     "Join needs an explicit ON predicate over declared relationship keys.",
                     code="missing_join_keys",
@@ -287,25 +293,45 @@ def validate_semantic_sql(query, catalog, *, metric_names=(), relationship_names
                     repair="Retrieve the selected relationships and use every physical key pair in ON. Build calendar grids and cross-products of non-scalar populations over named saved data, not warehouse joins.",
                 )
             pairs = {}
-            for condition in (
-                predicate.flatten() if isinstance(predicate, exp.And) else [predicate]
-            ):
-                if not isinstance(condition, exp.EQ):
-                    continue
-                left, other = condition.this, condition.expression
-                if (
-                    not isinstance(left, exp.Column)
-                    or not isinstance(other, exp.Column)
-                    or left.table == other.table
+            if using_cols:
+                for ident in using_cols:
+                    col_name = ident.name if isinstance(ident, exp.Identifier) else str(ident)
+                    right_col = exp.Column(
+                        this=exp.to_identifier(col_name),
+                        table=exp.to_identifier(right),
+                    )
+                    b = origin(scope, right_col)
+                    if not b:
+                        continue
+                    for left_alias in seen_aliases:
+                        left_col = exp.Column(
+                            this=exp.to_identifier(col_name),
+                            table=exp.to_identifier(left_alias),
+                        )
+                        a = origin(scope, left_col)
+                        if a:
+                            pairs.setdefault((left_alias, right), set()).add((a, b))
+            if predicate is not None:
+                for condition in (
+                    predicate.flatten() if isinstance(predicate, exp.And) else [predicate]
                 ):
-                    continue
-                if right not in (left.table, other.table):
-                    continue
-                if other.table != right:
-                    left, other = other, left
-                a, b = origin(scope, left), origin(scope, other)
-                if a and b:
-                    pairs.setdefault((left.table, other.table), set()).add((a, b))
+                    if not isinstance(condition, exp.EQ):
+                        continue
+                    left, other = condition.this, condition.expression
+                    if (
+                        not isinstance(left, exp.Column)
+                        or not isinstance(other, exp.Column)
+                        or left.table == other.table
+                    ):
+                        continue
+                    if right not in (left.table, other.table):
+                        continue
+                    if other.table != right:
+                        left, other = other, left
+                    a, b = origin(scope, left), origin(scope, other)
+                    if a and b:
+                        pairs.setdefault((left.table, other.table), set()).add((a, b))
+            seen_aliases.append(right)
             matched = match_pairs(pairs)
             if not matched:
                 # Separately aggregated populations can share a grouping dimension
@@ -533,23 +559,35 @@ def validate_semantic_sql(query, catalog, *, metric_names=(), relationship_names
 
     # Persist only exact output bindings; expressions modified by arithmetic,
     # windows or opaque saved-data transformations are not claimed as canonical.
+    # Auto-detect canonical metrics in the final projection even when metric_names
+    # was omitted, while still validating any explicitly named metrics above.
     metric_columns = {}
+    inferred_metrics = list(metrics)
+    candidate_metrics = metrics if metrics else list(catalog.metrics)
     if scopes and isinstance(scopes[-1].expression, exp.Select):
+        expected_by_metric = {
+            name: normalized(
+                parse_expression(bindings.metrics[name].expression, catalog.dialect)
+            )
+            for name in candidate_metrics
+        }
         for projection in scopes[-1].expression.selects:
             actual = output_expression(scopes[-1], projection)
-            for name in metrics:
-                expected = normalized(
-                    parse_expression(bindings.metrics[name].expression, catalog.dialect)
-                )
-                if actual is not None and actual == expected:
+            if actual is None:
+                continue
+            for name, expected in expected_by_metric.items():
+                if expected is not None and actual == expected:
                     metric_columns[projection.alias_or_name.casefold()] = name
+                    if name not in inferred_metrics:
+                        inferred_metrics.append(name)
+                    break
     return {
-        "metric_names": metrics,
+        "metric_names": inferred_metrics,
         "metric_columns": metric_columns,
         "relationship_names": sorted(used),
         "warnings": sorted(warnings),
         "selected_entities": sorted(
-            {"metric:" + name for name in metrics}
+            {"metric:" + name for name in inferred_metrics}
             | {"relationship:" + name for name in used}
             | {
                 "field:" + parent + "." + field

@@ -99,6 +99,7 @@ class DatasetReceipt(StrictModel):
     columns: list[str]
     row_count: int
     truncated: bool
+    sample_rows: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SQLAnalysisResponse(StrictModel):

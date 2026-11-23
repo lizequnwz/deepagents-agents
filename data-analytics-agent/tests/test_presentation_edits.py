@@ -230,9 +230,10 @@ def test_chart_controls_save_matching_report_and_show_preview(
         assert not app.exception
         assert not app.warning, [w.value for w in app.warning]
         assert not app.error, [e.value for e in app.error]
-        assert next(
+        preview = next(
             e for e in [*app.expander, *app.status] if e.label == "Report preview"
-        ).proto.expanded
+        )
+        assert not preview.proto.expanded
         next(t for t in app.text_input if t.label == "Chart title").set_value(
             "Revised revenue"
         )

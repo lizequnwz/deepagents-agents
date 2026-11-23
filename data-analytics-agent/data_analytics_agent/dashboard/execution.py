@@ -345,7 +345,7 @@ def _report_spec(spec, results, thread_id, source_id, applied, input_result_ids)
                     "title": component.title,
                     "result_id": component.result_id,
                     "columns": component.columns,
-                    "row_limit": 10,
+                    "row_limit": component.row_limit,
                 }
             )
     blocks[1:1] = [

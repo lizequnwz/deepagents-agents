@@ -174,15 +174,22 @@ def create_query_saved_results_tool(results, runs, *, source_id):
         from sqlglot import exp
 
         ctes = {cte.alias_or_name for cte in parsed.find_all(exp.CTE)}
-        if any(
-            not isinstance(table.this, exp.Identifier)
-            or table.db
-            or table.catalog
-            or table.name not in set(bindings) | ctes
-            for table in parsed.find_all(exp.Table)
-        ):
+        safe_table_fns = {"generate_series", "range", "unnest"}
+
+        def _allowed_table(table: exp.Table) -> bool:
+            if table.db or table.catalog:
+                return False
+            if isinstance(table.this, exp.Identifier):
+                return table.name in set(bindings) | ctes
+            if isinstance(table.this, (exp.GenerateSeries, exp.Unnest)):
+                return True
+            if isinstance(table.this, exp.Anonymous):
+                return table.this.name.casefold() in safe_table_fns
+            return False
+
+        if any(not _allowed_table(table) for table in parsed.find_all(exp.Table)):
             raise ToolException(
-                "Query only the explicitly bound saved datasets and your CTEs."
+                "Query only the explicitly bound saved datasets, your CTEs, or built-in calendar/sequence functions (generate_series, range, unnest)."
             )
         try:
             selected = {

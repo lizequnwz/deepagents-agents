@@ -99,11 +99,14 @@ def get_upload(storage, upload_id) -> UploadedFile | None:
 
 def uploads_for_thread(services, thread_id) -> list[UploadedFile]:
     conversation = services.conversations.get(thread_id)
-    return [
-        item
-        for item in services.storage.load("uploads", UploadedFile).values()
-        if item.thread_id == thread_id and item.source_id == conversation.source_id
-    ]
+    return list(
+        services.storage.load_matching(
+            "uploads",
+            UploadedFile,
+            thread_id=thread_id,
+            source_id=conversation.source_id,
+        ).values()
+    )
 
 
 def upload_for_thread(services, thread_id, upload_id) -> UploadedFile:
@@ -134,16 +137,16 @@ def file_source(services, source_id):
         return None
     from data_analytics_agent.documents import Document
 
-    tables = [
-        item
-        for item in services.storage.load("uploads", UploadedFile).values()
-        if item.source_id == source_id
-    ]
-    docs = [
-        item
-        for item in services.storage.load("documents", Document).values()
-        if item.source_id == source_id
-    ]
+    tables = list(
+        services.storage.load_matching(
+            "uploads", UploadedFile, source_id=source_id
+        ).values()
+    )
+    docs = list(
+        services.storage.load_matching(
+            "documents", Document, source_id=source_id
+        ).values()
+    )
     if tables:
         return upload_source(
             tables,

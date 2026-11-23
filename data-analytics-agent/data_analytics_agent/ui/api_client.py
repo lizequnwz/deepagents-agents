@@ -162,10 +162,18 @@ class AgentAPIClient:
     def get_conversation_source(self, thread_id: str):
         return self.request("GET", f"/api/conversations/{thread_id}/source")
 
-    def start_conversation(self, message: str, *, source_id: str | None = None):
-        payload = {"message": message}
+    def start_conversation(
+        self,
+        message: str,
+        *,
+        source_id: str | None = None,
+        dashboard: bool = False,
+    ):
+        payload: dict[str, Any] = {"message": message}
         if source_id is not None:
             payload["source_id"] = source_id
+        if dashboard:
+            payload["dashboard"] = True
         return self.request(
             "POST",
             "/api/conversations/start",
@@ -181,14 +189,18 @@ class AgentAPIClient:
         message: str,
         *,
         previous_report_id=None,
+        dashboard: bool = False,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "message": message,
+            "previous_report_id": previous_report_id,
+        }
+        if dashboard:
+            payload["dashboard"] = True
         return self.request(
             "POST",
             f"/api/conversations/{thread_id}/messages",
-            json={
-                "message": message,
-                "previous_report_id": previous_report_id,
-            },
+            json=payload,
         )
 
     def send_correction(self, run_id: str, message: str):
@@ -288,6 +300,11 @@ class AgentAPIClient:
         """Fetch the exact stored HTML and immutable report metadata."""
 
         return self.request("GET", f"/api/reports/{report_id}", timeout=30)
+
+    def get_report_spec(self, report_id: str) -> dict[str, Any]:
+        """Fetch the declarative ReportSpec for native Streamlit rendering."""
+
+        return self.request("GET", f"/api/reports/{report_id}/spec", timeout=15)
 
     def report_view_url(self, report_id: str) -> str:
         """Return the browser-facing full-page report URL."""

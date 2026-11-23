@@ -243,6 +243,7 @@ def create_lookup_values_tool(
         _runtime_context,
         execute_query,
     )
+    from data_analytics_agent.backends import SQLExecutionError, SQLValidationError
 
     @tool
     def lookup_values(
@@ -262,7 +263,18 @@ def create_lookup_values_tool(
             return json.loads(committed)
         if reason := runs.analysis_stop_reason(context.run_id):
             return {"ok": False, "error": reason}
+        if dataset_name not in catalog.datasets:
+            available = ", ".join(sorted(catalog.datasets)[:20])
+            raise ToolException(
+                f"Unknown logical dataset {dataset_name!r}. Available datasets: {available}."
+            )
         dataset = catalog.datasets[dataset_name]
+        if field_name not in dataset.fields:
+            available_fields = ", ".join(sorted(dataset.fields)[:25])
+            raise ToolException(
+                f"Unknown logical field {field_name!r} on dataset {dataset_name!r}. "
+                f"Available fields: {available_fields}."
+            )
         field = dataset.fields[field_name]
         literal = exp.Literal.string("%" + search.lower() + "%").sql(
             dialect=source.dialect
@@ -283,19 +295,28 @@ def create_lookup_values_tool(
         runs.set_phase(context.run_id, "retrieving_data")
         purpose = f"Value lookup: {dataset_name}.{field_name}"
         with runs.source_worker(context.run_id):
-            result = execute_query(
-                backend=backend,
-                source=source,
-                query=query,
-                thread_id=context.thread_id,
-                result_store=results,
-                originating_question=context.question,
-                purpose=purpose,
-                cancel=runs.cancel_event(context.run_id),
-            )
+            try:
+                result = execute_query(
+                    backend=backend,
+                    source=source,
+                    query=query,
+                    thread_id=context.thread_id,
+                    result_store=results,
+                    originating_question=context.question,
+                    purpose=purpose,
+                    cancel=runs.cancel_event(context.run_id),
+                )
+            except (
+                SQLExecutionError,
+                SQLValidationError,
+                TimeoutError,
+                ValueError,
+            ) as exc:
+                raise ToolException(str(exc)) from exc
         response = result.model_dump(mode="json")
         record_dataset(runs, runtime, response, purpose)
         runs.storage.commit(context.run_id, call_id, json.dumps(response))
         return response
 
+    lookup_values.handle_tool_error = True
     return lookup_values

@@ -103,18 +103,18 @@ class ChartRequest(VisualizationModel):
     title: str
     x: str | None = Field(
         default=None,
-        description="Saved x column. Scatter axes must be numeric; use a line chart for calendar dates.",
+        description="Saved x column (numeric for scatter; dates for line).",
     )
     y: list[str] = Field(default_factory=list)
     waterfall_measure: str | None = Field(
         default=None,
-        description="Waterfall saved column: first absolute baseline, then relative contributions, then total ending value. Saved row order is retained.",
+        description="Waterfall measure-type column (absolute, relative, total).",
     )
     stage_order: list[str] | None = Field(
         default=None,
         min_length=2,
         max_length=30,
-        description="Funnel stage labels in explicit process order, covering every saved stage exactly once. Counts must not increase in this order.",
+        description="Explicit non-increasing funnel stage order.",
     )
     secondary_y: str | None = None
     color: str | None = None

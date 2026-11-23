@@ -26,7 +26,6 @@ npm --prefix frontend run build
 node tests/ui/run.mjs
 node tests/ui/deployment.mjs
 node tests/ui/genbi-interactions.mjs
-node tests/ui/a2ui-preview.mjs
 node tests/ui/editorial.mjs
 ```
 
@@ -44,8 +43,6 @@ The GenBI interaction runner adds exact multi-value drafts, full saved-domain
 search, real chart-mark and keyboard selections, completed chart/report edits,
 evidence inspection, narrow layouts and interrupted-stream recovery. It uses the
 same isolated services and never sends provider requests.
-The A2UI runner uses the production React build and a scripted layout model.
-It compares layouts over the same saved evidence and exercises revision changes.
 The editorial runner adds title/chart placement, compact metrics, exact-value
 keyboard access, matching metric/report format revisions, saved width edits,
 review visibility, desktop/dark/phone captures and overflow checks.

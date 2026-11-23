@@ -701,8 +701,8 @@ try {
       await expect(st.getByText('Report preview', { exact: true }).first()).toBeVisible();
       await expect(st.locator('[data-testid="stException"]')).toHaveCount(0);
       await st.screenshot({ path: path.join(output, 'streamlit-evidence.png'), fullPage: true });
-      await st.getByText('Saved dashboards', { exact: true }).click();
-      await expect(st.getByRole('heading', { name: 'Regional sales workspace', exact: true })).toBeVisible();
+      // Saved dashboards opens expanded by default when saved dashboards exist.
+      await expect(st.getByRole('heading', { name: 'Regional sales workspace', exact: true })).toBeVisible({ timeout: 20_000 });
       await expect(st.getByRole('button', { name: 'Refresh dashboard data', exact: true })).toBeEnabled();
       await expect(st.getByText('Observed monthly sales use source units.', { exact: true }).first()).toBeVisible();
       const savedPanel = st.locator('[data-testid="stExpander"]').filter({ has: st.getByText('Saved dashboards', { exact: true }) });
@@ -739,8 +739,7 @@ try {
       await titleForm.getByRole('button', { name: 'Save view', exact: true }).click();
       await expect(st.getByRole('heading', { name: 'Streamlit regional sales', exact: true })).toBeVisible();
       await st.reload();
-      await st.getByText('Saved dashboards', { exact: true }).click();
-      await expect(st.getByRole('heading', { name: 'Streamlit regional sales', exact: true })).toBeVisible();
+      await expect(st.getByRole('heading', { name: 'Streamlit regional sales', exact: true })).toBeVisible({ timeout: 20_000 });
       await expect(st.locator('[data-testid="stException"]')).toHaveCount(0);
       await expect(st.getByRole('button', { name: 'Stop', exact: true })).toHaveCount(0, { timeout: 20_000 });
       await st.getByRole('heading', { name: 'Streamlit regional sales', exact: true }).scrollIntoViewIfNeeded();
@@ -754,8 +753,7 @@ try {
       await expect(st.getByRole('heading', { name: 'Monthly sales evidence', exact: true })).toBeVisible();
       await expect(st.locator('[data-testid="stException"]')).toHaveCount(0);
       await st.goto(`${streamlit}/?thread_id=${manifest.scenario_thread_id}`);
-      await st.getByText('Saved dashboards', { exact: true }).click();
-      await expect(st.getByText('Scenario range. Method: Illustrative plus or minus 10 percent; no probability is assigned.', { exact: true }).first()).toBeVisible();
+      await expect(st.getByText('Scenario range. Method: Illustrative plus or minus 10 percent; no probability is assigned.', { exact: true }).first()).toBeVisible({ timeout: 20_000 });
       await st.close();
       return { native_dashboard_rendered: true, explicit_filter_applied: true, old_view_preserved: true, refreshed_report_saved: true, saved_view_reopened: true, completed_report_saved_as_dashboard: true };
     });

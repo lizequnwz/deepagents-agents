@@ -70,6 +70,21 @@ class Settings:
         default_factory=lambda: os.getenv("MODEL_PROVIDER", "openai")
     )
     model: str = field(default_factory=lambda: os.getenv("MODEL_ID", "gpt-5.6-luna"))
+    coordinator_reasoning_effort: str = field(
+        default_factory=lambda: os.getenv("COORDINATOR_REASONING_EFFORT", "low")
+    )
+    specialist_reasoning_effort: str = field(
+        default_factory=lambda: os.getenv("SPECIALIST_REASONING_EFFORT", "medium")
+    )
+    model_max_input_tokens: int = field(
+        default_factory=lambda: _env_positive_int("MODEL_MAX_INPUT_TOKENS", 128_000)
+    )
+    prompt_cache_retention: str = field(
+        default_factory=lambda: os.getenv("PROMPT_CACHE_RETENTION", "").strip()
+    )
+    checkpoint_retention_runs: int = field(
+        default_factory=lambda: _env_positive_int("CHECKPOINT_RETENTION_RUNS", 5)
+    )
     transcription_model: str = field(
         default_factory=lambda: os.getenv("TRANSCRIPTION_MODEL", "whisper-1")
     )

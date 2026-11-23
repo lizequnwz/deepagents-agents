@@ -170,6 +170,7 @@ def render_conversation_draft(
     upload_max_bytes: int,
     *,
     react_ui_enabled: bool,
+    create_dashboard: bool = False,
 ) -> None:
     render_page_header(
         subtitle="Ask a data question and Automatic will look for a matching source. "
@@ -241,7 +242,11 @@ def render_conversation_draft(
     try:
         status = "Starting your conversation…" if selected_source else "Checking available data sources…"
         with st.spinner(status):
-            result = client.start_conversation(question, source_id=selected_source or None)
+            result = client.start_conversation(
+                question,
+                source_id=selected_source or None,
+                dashboard=create_dashboard,
+            )
     except APIError as exc:
         st.session_state["draft_question"] = question
         st.session_state["draft_error"] = str(exc)
@@ -478,6 +483,12 @@ if new_conversation:
     st.rerun()
 
 with st.sidebar:
+    dashboard_mode = st.toggle(
+        "Create interactive dashboard",
+        value=False,
+        key="dashboard_mode_toggle",
+        help="When enabled, your next question builds a native interactive Streamlit dashboard with filters and KPI cards.",
+    )
     saved_conversations = client.list_conversations()
     with st.expander("Saved conversations", expanded=False):
         for saved in reversed(saved_conversations):
@@ -538,7 +549,11 @@ with st.sidebar:
 
 if conversation is None:
     render_conversation_draft(
-        client, data_sources, upload_max_bytes, react_ui_enabled=react_ui_enabled
+        client,
+        data_sources,
+        upload_max_bytes,
+        react_ui_enabled=react_ui_enabled,
+        create_dashboard=dashboard_mode,
     )
     st.stop()
 
@@ -673,6 +688,7 @@ if submission and not submission.files and submission.text.strip():
             run = client.send_message(
                 thread_id,
                 typed_question,
+                dashboard=dashboard_mode,
             )
         st.session_state["active_run_id"] = active_run_id or run["run_id"]
         st.rerun()

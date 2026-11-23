@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from langchain.tools import tool, ToolRuntime
+from langchain_core.tools import ToolException
 from pydantic import BaseModel, ConfigDict
 
 from data_analytics_agent.datasets import StoreNotFound
@@ -39,11 +40,11 @@ class Document(BaseModel):
 
 
 def documents_for_thread(storage, thread_id, source_id):
-    return [
-        doc
-        for doc in storage.load("documents", Document).values()
-        if doc.thread_id == thread_id and doc.source_id == source_id
-    ]
+    return list(
+        storage.load_matching(
+            "documents", Document, thread_id=thread_id, source_id=source_id
+        ).values()
+    )
 
 
 def get_document(storage, document_id, thread_id, source_id):
@@ -276,37 +277,52 @@ def create_document_tools(storage, *, source_id):
         start_line: int = 1,
         line_count: int = 10,
     ) -> dict:
-        """Read at most ten cited lines from an attached document page. Parsed tables need schema review before calculation."""
+        """Read up to 50 cited lines (capped at 4,000 chars) from an attached document page. Parsed tables need schema review before calculation."""
         context = _runtime_context(runtime)
-        doc = get_document(storage, document_id, context.thread_id, source_id)
+        try:
+            doc = get_document(storage, document_id, context.thread_id, source_id)
+        except StoreNotFound as exc:
+            raise ToolException(
+                f"Unknown document {document_id!r}. Call list_documents to see available document IDs."
+            ) from exc
         if (
             not 1 <= page <= doc.page_count
             or start_line < 1
-            or not 1 <= line_count <= 10
+            or not 1 <= line_count <= 50
         ):
-            raise ValueError(
-                "Choose an existing page, positive start line and 1–10 lines."
+            raise ToolException(
+                f"Choose page 1–{doc.page_count}, positive start_line, and line_count 1–50."
             )
         payload = json.loads(Path(doc.extracted_path).read_text())
         lines = payload["pages"][page - 1]["text"].splitlines()
-        return {
+        selected: list[str] = []
+        total_chars = 0
+        truncated = False
+        for line in lines[start_line - 1 : start_line - 1 + line_count]:
+            clipped = line[:1000]
+            if selected and total_chars + len(clipped) > 4_000:
+                truncated = True
+                break
+            selected.append(clipped)
+            total_chars += len(clipped)
+        response = {
             "document": doc.reference(),
             "page": page,
             "start_line": start_line,
             "total_lines": len(lines),
-            "lines": [
-                line[:1000]
-                for line in lines[start_line - 1 : start_line - 1 + line_count]
-            ],
+            "lines": selected,
             "note": "Extraction is unreviewed context. Use reviewed document tables for numerical calculations.",
         }
+        if truncated:
+            response["truncated"] = True
+        return response
 
     @tool
     def search_documents(query: str, runtime: ToolRuntime) -> dict:
         """Find up to ten literal text matches with exact document/page/line references."""
         context = _runtime_context(runtime)
         if not query.strip() or len(query) > 200:
-            raise ValueError("Use a nonempty search term of at most 200 characters.")
+            raise ToolException("Use a nonempty search term of at most 200 characters.")
         hits = []
         for doc in documents_for_thread(storage, context.thread_id, source_id):
             for page in json.loads(Path(doc.extracted_path).read_text())["pages"]:
@@ -325,6 +341,8 @@ def create_document_tools(storage, *, source_id):
                             return {"matches": hits, "limit_reached": True}
         return {"matches": hits, "limit_reached": False}
 
+    read_document.handle_tool_error = True
+    search_documents.handle_tool_error = True
     return [list_documents, read_document, search_documents]
 
 

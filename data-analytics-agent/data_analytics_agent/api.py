@@ -247,11 +247,11 @@ class Services:
 
     def source_summary(self, source_id: str) -> DataSourceSummary:
         if source := file_source(self, source_id):
-            tables = [
-                item
-                for item in self.storage.load("uploads", UploadedFile).values()
-                if item.source_id == source_id
-            ]
+            tables = list(
+                self.storage.load_matching(
+                    "uploads", UploadedFile, source_id=source_id
+                ).values()
+            )
             ready = all(item.confirmed for item in tables)
             return DataSourceSummary(
                 source_id=source_id,
@@ -325,13 +325,15 @@ class Services:
 
             tables = [
                 item.model_dump(mode="json")
-                for item in self.storage.load("uploads", UploadedFile).values()
-                if item.source_id == source_id
+                for item in self.storage.load_matching(
+                    "uploads", UploadedFile, source_id=source_id
+                ).values()
             ]
             docs = [
                 doc.reference()
-                for doc in self.storage.load("documents", Document).values()
-                if doc.source_id == source_id
+                for doc in self.storage.load_matching(
+                    "documents", Document, source_id=source_id
+                ).values()
             ]
             return hashlib.sha256(
                 json.dumps(
@@ -347,6 +349,8 @@ class Services:
                     agent_resolver=self.agent_for_source,
                     source_resolver=self.source,
                     catalog_version_resolver=self.source_version,
+                    checkpointer_resolver=lambda: self.checkpointer,
+                    checkpoint_retention_runs=self.settings.checkpoint_retention_runs,
                     conversations=self.conversations,
                     runs=self.runs,
                     results=self.results,

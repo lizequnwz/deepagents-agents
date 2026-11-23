@@ -29,26 +29,13 @@ def create_analysis_tools(results, runs, analyses, *, source_id, limits):
         analysis_kind: Literal["general", "forecast"],
         runtime: ToolRuntime,
     ) -> dict:
-        """Execute a Python step with named pandas DataFrames in datasets.
+        """Execute Python in a fresh process with named DataFrames in datasets[alias].
 
-        Declare analysis_kind='forecast' before forecasting, including its preparation.
-        A declared forecast cannot complete without validated saved evaluation.
-        General exploration/statistics/prediction use 'general'.
-        Set analysis_outputs to compact text/scalars/tables/figures and
-        output_datasets to named DataFrames to save for later steps. Each call
-        is a fresh process; explicitly load all needed saved inputs. Return at most
-        10 named outputs; combine related scalar diagnostics in a small table.
-        Save full rows in output_datasets, not strings, stdout or analysis_outputs.
-        For labeled Series (including statsmodels parameters), use .iloc for
-        positional access. Recompute and save flags whenever a screening rule changes.
-        Example: inputs={"sales": "saved-result-id"}, code="df = datasets['sales'];
-        analysis_outputs = {'rows': len(df)}". There are no automatic variables
-        named sales, source, data, or df: use datasets['sales'] explicitly.
-        Reusable DataFrame procedures can be imported from
-        data_analytics_agent.analysis.exploration, preparation, diagnostics,
-        customer, statistical, prediction, time_series and scenarios. Their exact
-        sources are captured with execution and portable replay. Load the analysis
-        skill's practical-workflows reference for signatures and saved outputs.
+        Use analysis_kind='forecast' for forecasting (requires validated evaluation to
+        complete) or 'general' otherwise. Assign compact results to analysis_outputs
+        (<=10 items) and full DataFrames to output_datasets. Reusable procedures live
+        under data_analytics_agent.analysis.{exploration,preparation,diagnostics,
+        customer,statistical,prediction,time_series,scenarios}.
         """
         context = _runtime_context(runtime)
         assignment_id = runtime.state["assignment_id"]
@@ -147,22 +134,13 @@ def create_analysis_tools(results, runs, analyses, *, source_id, limits):
         requested_data: str = "",
         forecast_evaluation: ForecastEvaluationRequest | None = None,
     ) -> dict:
-        """Finish this analytical assignment, or request more SQL data with a complete brief.
+        """Finish this analytical assignment or request more SQL data (needs_sql_reshape).
 
-        Select authoritative final_outputs by execution_id and output name, and
-        final_result_ids from this assignment's saved output_datasets. Supply empty
-        selections for unsupported partial outcomes. Earlier executions remain
-        inspectable provenance, but their superseded diagnostics are not findings.
-        You may be assigned again after the coordinator retrieves more data.
-        Supply interpretation, not artifact IDs or copied code. Derive counts and
-        flagged observations from the final saved output, never from mental counting.
-        Before finishing, verify the saved flag column matches your final method;
-        a degenerate-scale fallback requires recomputing and saving that column.
-        Keep declared units and unknown completeness consistent in ALL outputs.
-        For a forecast, save actuals, holdout predictions, baseline and future
-        predictions as a named dataset and provide forecast_evaluation. Its scores
-        are recomputed by application code; both training and holdout must precede
-        the future horizon. Declare preparation and interval meaning explicitly.
+        Select authoritative final_outputs ({execution_id: [output_names]}) and
+        final_result_ids from successful steps in this assignment (empty for unsupported
+        partial outcomes). Supply business interpretation derived from final saved outputs
+        with consistent units/completeness. Forecasts must pass forecast_evaluation over a
+        saved prediction table with chronological train/holdout preceding the future horizon.
         """
         context = _runtime_context(runtime)
         assignment_id = runtime.state["assignment_id"]
@@ -171,7 +149,9 @@ def create_analysis_tools(results, runs, analyses, *, source_id, limits):
             return json.loads(committed)
         executions = [
             item
-            for item in runs.get_python_execution(context.run_id)
+            for item in runs.get_python_execution(
+                context.run_id, hydrate_workflow_sources=False
+            )
             if item.assignment_id == assignment_id
         ]
         input_result_ids = list(

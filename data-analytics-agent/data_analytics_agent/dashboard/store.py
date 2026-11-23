@@ -113,15 +113,13 @@ class DashboardStore:
     def history(self, dashboard_id, thread_id, *, source_id):
         self.get(dashboard_id, thread_id, source_id=source_id)
         return sorted(
-            [
-                r
-                for r in self.storage.load(
-                    "dashboard_revisions", DashboardRevision
-                ).values()
-                if r.dashboard_id == dashboard_id
-                and r.thread_id == thread_id
-                and r.source_id == source_id
-            ],
+            self.storage.load_matching(
+                "dashboard_revisions",
+                DashboardRevision,
+                dashboard_id=dashboard_id,
+                thread_id=thread_id,
+                source_id=source_id,
+            ).values(),
             key=lambda r: r.version,
         )
 
@@ -153,14 +151,15 @@ class DashboardStore:
                 raise DashboardConflict(
                     "A new dashboard cannot declare a previous revision."
                 )
+            run_candidates = list(
+                self.storage.load_matching(
+                    "dashboard_candidates",
+                    DashboardCandidate,
+                    **{"revision.run_id": run_id},
+                ).values()
+            )
             if request_id:
-                existing = [
-                    c
-                    for c in self.storage.load(
-                        "dashboard_candidates", DashboardCandidate
-                    ).values()
-                    if c.revision.run_id == run_id and c.request_id == request_id
-                ]
+                existing = [c for c in run_candidates if c.request_id == request_id]
                 if existing:
                     candidate = existing[0]
                     if (
@@ -171,13 +170,7 @@ class DashboardStore:
                             "The dashboard request ID was reused with different content."
                         )
                     return candidate.revision
-            pending = [
-                c
-                for c in self.storage.load(
-                    "dashboard_candidates", DashboardCandidate
-                ).values()
-                if c.revision.run_id == run_id and c.status == "preparing"
-            ]
+            pending = [c for c in run_candidates if c.status == "preparing"]
             for candidate in pending:
                 if (
                     candidate.revision.spec == spec
@@ -223,10 +216,12 @@ class DashboardStore:
     def candidate_for_run(self, run_id):
         candidates = [
             c
-            for c in self.storage.load(
-                "dashboard_candidates", DashboardCandidate
+            for c in self.storage.load_matching(
+                "dashboard_candidates",
+                DashboardCandidate,
+                **{"revision.run_id": run_id},
             ).values()
-            if c.revision.run_id == run_id and c.status != "failed"
+            if c.status != "failed"
         ]
         return (
             max(candidates, key=lambda c: c.revision.created_at).revision
@@ -239,13 +234,13 @@ class DashboardStore:
             raise ValueError(
                 "Dashboard publication requires the completed HTML report."
             )
-        candidates = [
-            c
-            for c in self.storage.load(
-                "dashboard_candidates", DashboardCandidate
+        candidates = list(
+            self.storage.load_matching(
+                "dashboard_candidates",
+                DashboardCandidate,
+                **{"revision.run_id": run_id},
             ).values()
-            if c.revision.run_id == run_id
-        ]
+        )
         finalized = []
         for candidate in candidates:
             if candidate.status == "failed":
@@ -508,32 +503,28 @@ class DashboardStore:
 
     def action_for_run(self, run_id):
         return next(
-            (
-                a
-                for a in self.storage.load(
-                    "dashboard_actions", DashboardActionRecord
+            iter(
+                self.storage.load_matching(
+                    "dashboard_actions", DashboardActionRecord, run_id=run_id
                 ).values()
-                if a.run_id == run_id
             ),
             None,
         )
 
     def latest_action(self, dashboard_id, thread_id, *, source_id):
         self.get(dashboard_id, thread_id, source_id=source_id)
-        actions = [
-            a
-            for a in self.storage.load(
-                "dashboard_actions", DashboardActionRecord
+        actions = list(
+            self.storage.load_matching(
+                "dashboard_actions", DashboardActionRecord, dashboard_id=dashboard_id
             ).values()
-            if a.dashboard_id == dashboard_id
-        ]
+        )
         return max(actions, key=lambda a: a.created_at) if actions else None
 
     def fail_for_run(self, run_id, error):
-        for action in self.storage.load(
-            "dashboard_actions", DashboardActionRecord
+        for action in self.storage.load_matching(
+            "dashboard_actions", DashboardActionRecord, run_id=run_id
         ).values():
-            if action.run_id == run_id and action.status in {"queued", "running"}:
+            if action.status in {"queued", "running"}:
                 self.storage.put(
                     "dashboard_actions",
                     action.action_id,

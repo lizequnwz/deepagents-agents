@@ -3,14 +3,8 @@
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
-from fastapi.concurrency import run_in_threadpool
 from pydantic import Field
 
-from data_analytics_agent.dashboard.layout import (
-    DashboardLayoutUnavailable,
-    InvalidDashboardLayout,
-    generate_dashboard_layout,
-)
 from data_analytics_agent.dashboard.presentation import (
     DashboardPresentationEdit,
     DashboardPresentationRenderError,
@@ -27,10 +21,6 @@ from data_analytics_agent.dashboard.schemas import (
 )
 from data_analytics_agent.dashboard.service import DashboardService
 from data_analytics_agent.dashboard.store import DashboardConflict
-from data_analytics_agent.dashboard.surfaces import (
-    AnalyticalSurface,
-    compile_dashboard_surface,
-)
 from data_analytics_agent.schemas import RunStatus
 
 
@@ -40,11 +30,6 @@ class CreateDashboardRequest(DashboardModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     spec: DashboardSpec | None = None
     filters: list[DashboardFilter] | None = None
-
-
-class PreviewLayoutRequest(DashboardModel):
-    expected_revision: str = Field(min_length=1, max_length=100)
-    instruction: str = Field(min_length=1, max_length=500)
 
 
 def dashboard_router(services) -> APIRouter:
@@ -114,61 +99,6 @@ def dashboard_router(services) -> APIRouter:
     def get_dashboard(thread_id: str, dashboard_id: str):
         item = conversation(thread_id)
         return service.view(dashboard_id, thread_id, source_id=item.source_id)
-
-    @router.post("/{dashboard_id}/surface", response_model=AnalyticalSurface)
-    async def dashboard_surface(
-        thread_id: str, dashboard_id: str, request: PreviewLayoutRequest
-    ):
-        def current_revision():
-            item = conversation(thread_id)
-            revision = services.dashboards.get(
-                dashboard_id, thread_id, source_id=item.source_id
-            )
-            if revision.revision_id != request.expected_revision:
-                raise HTTPException(
-                    409, "The dashboard changed. Open Preview layout again."
-                )
-            return revision
-
-        def snapshot():
-            with services._lock:
-                revision = current_revision()
-                evidence = service._evidence(thread_id, revision.source_id)
-                chart_titles = {
-                    component.chart_id: evidence.chart_spec(component.chart_id).title
-                    for component in revision.spec.components
-                    if component.type == "chart" and component.chart_id
-                }
-            return revision, chart_titles
-
-        revision, chart_titles = await run_in_threadpool(snapshot)
-        try:
-            layout = await generate_dashboard_layout(
-                services.settings,
-                revision,
-                request.instruction,
-                chart_title=chart_titles.__getitem__,
-            )
-        except DashboardLayoutUnavailable as exc:
-            raise HTTPException(
-                503, "Layout generation is unavailable. Try again."
-            ) from exc
-        except InvalidDashboardLayout as exc:
-            raise HTTPException(
-                502, "The model returned an invalid layout. Try again."
-            ) from exc
-
-        def compile_current():
-            with services._lock:
-                current_revision()
-                try:
-                    return compile_dashboard_surface(revision, layout)
-                except ValueError as exc:
-                    raise HTTPException(
-                        502, "The model returned an invalid layout. Try again."
-                    ) from exc
-
-        return await run_in_threadpool(compile_current)
 
     @router.get("/{dashboard_id}/filters/{filter_id}/values")
     def filter_values(
@@ -274,13 +204,13 @@ def dashboard_router(services) -> APIRouter:
             item = conversation(thread_id)
             services.dashboards.get(dashboard_id, thread_id, source_id=item.source_id)
             previous = next(
-                (
-                    action
-                    for action in services.storage.load(
-                        "dashboard_actions", DashboardActionRecord
+                iter(
+                    services.storage.load_matching(
+                        "dashboard_actions",
+                        DashboardActionRecord,
+                        dashboard_id=dashboard_id,
+                        request_id=request.request_id,
                     ).values()
-                    if action.dashboard_id == dashboard_id
-                    and action.request_id == request.request_id
                 ),
                 None,
             )

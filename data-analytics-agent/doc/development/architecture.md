@@ -191,20 +191,21 @@ completion share the correction lock. Deleting history removes dashboard state,
 candidates and actions with the conversation. This remains a local single-user
 product; the scoped API is not a hosted identity/authorization system.
 
-`ui_events.py` attaches to existing runs through a scoped GET event stream. Official
-AG-UI types encode public snapshots, safe activity and lifecycle outcomes. It does
-not invoke a graph or publish raw graph state, tool arguments or private reasoning.
-Retained activity IDs support application-owned reconnect. This is not AG-UI's
-standard POST run binding. Reviews and clarification retain their existing command
-endpoints. React replaces active-run polling with this attachment and reads full
-details when findings, reviews or terminal state change.
+`ui_events.py` attaches to existing runs through a scoped GET event stream backed
+by per-run push wakeups from `RunStore`. Official AG-UI types encode public
+snapshots, safe activity and lifecycle outcomes. It does not invoke a graph or
+publish raw graph state, tool arguments or private reasoning. Retained activity
+IDs support application-owned reconnect. This is not AG-UI's standard POST run
+binding. Reviews and clarification retain their existing command endpoints.
+React replaces active-run polling with this attachment and reads full details
+when findings, reviews or terminal state change.
 
-The dashboard's `POST /surface` endpoint accepts a layout instruction for the
-current saved revision. A structured model call receives only component metadata
-and returns order and widths. The server validates the layout and compiles one
-A2UI 1.0 `createSurface` message. React validates the app catalog, resolves the
-component references against its loaded `DashboardView`, and displays a temporary
-preview. The saved revision and its report remain the source of evidence.
+Layout and title edits on saved dashboards use the deterministic `PATCH /view`
+endpoint (and the coordinator's `update_dashboard_view` tool) directly over the
+saved revision without invoking an extra layout model or re-running SQL.
+Streamlit serves as the default dynamic dashboard workbench with responsive
+KPI strips, `span`-aware multi-column grids, inline layout editing, Plotly
+cross-filtering, and native report highlight rendering.
 
 ## Chart intervals
 

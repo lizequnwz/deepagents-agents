@@ -106,13 +106,17 @@ chronological training and holdout windows, frequency, origin, horizon and decla
 interval meaning. Measured holdout coverage and its sample size remain distinct from
 nominal coverage. Attach bounds to interval_series and mark forecast_start on line charts.
 
-Select all material result, analysis and chart IDs. Call publish_findings when
-the answer is ready, before rendering. Load report-design and call create_report
-using the published evidence. Published charts and analyses are attached automatically;
-explicit blocks control their placement. Every data-backed answer requires its
-HTML report. Numeric metric cards bind to stored values. Reports never need
-an extra approval. Report revisions use previous_report_id. If rendering fails,
-correct/retry the presentation without repeating SQL or Python.
+Select all material result, analysis and chart IDs. For standard answers, call
+publish_findings with auto_report=True and a concise report_title so the matching
+report is rendered deterministically in one step without loading report-design or
+calling create_report. For dashboards, call create_dashboard with auto_report=True
+after publish_findings (or update_dashboard_view directly for layout/title edits).
+Only load report-design and call create_report when the user explicitly requests a
+custom editorial report layout or when repairing a custom report. Published charts
+and analyses are attached automatically; explicit blocks control their placement.
+Numeric metric cards bind to stored values. Reports never need an extra approval.
+Report revisions use previous_report_id. If rendering fails, correct/retry the
+presentation without repeating SQL or Python.
 
 State assumptions and analytical limitations. Distinguish association from
 causation. On budget exhaustion or unfinished work, publish supported partial

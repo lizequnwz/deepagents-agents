@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import lru_cache
+import hashlib
+from importlib.metadata import packages_distributions, version as package_version
 import json
 import os
 from pathlib import Path
@@ -10,7 +13,7 @@ import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory, gettempdir
-from threading import Thread, Event
+from threading import Lock, Thread, Event
 import base64
 from uuid import uuid4
 import time
@@ -21,6 +24,77 @@ from data_analytics_agent.agents.data_analysis.schemas import (
     PythonExecutionResult,
     AnalysisOutput,
 )
+
+_WORKFLOW_BUNDLE_LOCK = Lock()
+_WORKFLOW_BUNDLE_CACHE: tuple[tuple[tuple[str, int, int], ...], str, dict[str, str]] | None = None
+_STORED_WORKFLOW_BUNDLES: set[tuple[str, str]] = set()
+
+
+def _workflow_sources_bundle() -> tuple[str, dict[str, str]]:
+    """Load analysis library files with a deterministic SHA-256 content digest."""
+    global _WORKFLOW_BUNDLE_CACHE
+    analysis_dir = Path(__file__).resolve().parents[2] / "analysis"
+    files = sorted(analysis_dir.glob("*.py"), key=lambda path: path.name)
+    signature = tuple(
+        (path.name, stat.st_mtime_ns, stat.st_size)
+        for path in files
+        for stat in (path.stat(),)
+    )
+    with _WORKFLOW_BUNDLE_LOCK:
+        if _WORKFLOW_BUNDLE_CACHE is not None and _WORKFLOW_BUNDLE_CACHE[0] == signature:
+            return _WORKFLOW_BUNDLE_CACHE[1], _WORKFLOW_BUNDLE_CACHE[2]
+    sources = {path.name: path.read_text(encoding="utf-8") for path in files}
+    digest = hashlib.sha256(
+        json.dumps(sources, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    with _WORKFLOW_BUNDLE_LOCK:
+        _WORKFLOW_BUNDLE_CACHE = (signature, digest, sources)
+    return digest, sources
+
+
+def _store_workflow_bundle(storage: object | None, digest: str, sources: dict[str, str]) -> None:
+    """Persist each distinct workflow library snapshot once per storage database."""
+    if storage is None or not hasattr(storage, "put") or not hasattr(storage, "database"):
+        return
+    cache_key = (str(storage.database), digest)
+    with _WORKFLOW_BUNDLE_LOCK:
+        if cache_key in _STORED_WORKFLOW_BUNDLES:
+            return
+    if storage.get("workflow_bundles", digest, dict) is None:
+        storage.put("workflow_bundles", digest, sources, dict)
+    with _WORKFLOW_BUNDLE_LOCK:
+        if len(_STORED_WORKFLOW_BUNDLES) >= 256:
+            _STORED_WORKFLOW_BUNDLES.clear()
+        _STORED_WORKFLOW_BUNDLES.add(cache_key)
+
+
+def resolve_workflow_sources(
+    execution: PythonExecutionResult, storage: object | None = None
+) -> dict[str, str]:
+    """Hydrate workflow_sources on demand from content-addressed storage."""
+    if execution.workflow_sources:
+        return execution.workflow_sources
+    if execution.workflow_bundle_sha256 and storage is not None and hasattr(storage, "get"):
+        stored = storage.get("workflow_bundles", execution.workflow_bundle_sha256, dict)
+        if isinstance(stored, dict):
+            return stored
+    return {}
+
+
+@lru_cache(maxsize=1)
+def _cached_distribution_versions_json() -> str:
+    """Compute top-level module -> [(distribution, version)] once per parent process."""
+    resolved: dict[str, list[list[str]]] = {}
+    for module, distributions in packages_distributions().items():
+        entries: list[list[str]] = []
+        for distribution in distributions:
+            try:
+                entries.append([distribution, package_version(distribution)])
+            except Exception:
+                continue
+        if entries:
+            resolved[module] = entries
+    return json.dumps(resolved, ensure_ascii=False, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
@@ -192,25 +266,27 @@ def execute_python(
         workflow_dir = library_package / "analysis"
         workflow_dir.mkdir(parents=True)
         (library_package / "__init__.py").write_text('"""Saved analytical workflow source."""\n')
-        workflow_sources = {
-            path.name: path.read_text(encoding="utf-8")
-            for path in (Path(__file__).resolve().parents[2] / "analysis").glob("*.py")
-        }
+        workflow_sha256, workflow_sources = _workflow_sources_bundle()
         for name, content in workflow_sources.items():
             (workflow_dir / name).write_text(content, encoding="utf-8")
         frame_path = workdir / "datasets.json"
         code_path = workdir / "reviewed.py"
         config_path = workdir / "limits.json"
         output_path = workdir / "execution.json"
+        env_versions_path = workdir / "env_versions.json"
         frame_path.write_text(json.dumps(datasets), encoding="utf-8")
         code_path.write_text(code, encoding="utf-8", newline="")
         config_path.write_text(
             json.dumps(asdict(limits), sort_keys=True),
             encoding="utf-8",
         )
+        env_versions_path.write_text(
+            _cached_distribution_versions_json(), encoding="utf-8"
+        )
 
         environment = _sanitized_environment(workdir)
         environment["ANALYTICS_LIBRARY_ROOT"] = str(library_root)
+        environment["ANALYTICS_ENV_VERSIONS"] = str(env_versions_path)
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -324,6 +400,8 @@ def execute_python(
                 execution_id=execution_id,
             )
             derived[name] = saved.result_id
+        storage = getattr(result_store, "storage", None)
+        _store_workflow_bundle(storage, workflow_sha256, workflow_sources)
         return PythonExecutionResult(
             execution_id=execution_id,
             inputs=inputs,
@@ -335,6 +413,7 @@ def execute_python(
             stderr=stderr,
             elapsed_ms=elapsed_ms,
             runtime_versions=payload.get("runtime_versions", {}),
-            workflow_sources=workflow_sources,
+            workflow_bundle_sha256=workflow_sha256 if storage is not None else None,
+            workflow_sources={} if storage is not None else workflow_sources,
             warnings=warnings,
         )

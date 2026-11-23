@@ -153,32 +153,57 @@ class ResultStore:
             if hasattr(batches, "close"):
                 batches.close()
             temporary.unlink(missing_ok=True)
-        # DuckDB computes compact full-artifact summaries without copying rows into Python.
+        # DuckDB computes compact full-artifact summaries in a single vectorized scan.
         with duckdb.connect() as db:
             relation = db.read_parquet(str(path))
             profile = profile_result(columns or [], preview)
             summaries = []
-            for column in profile.columns:
-                name = '"' + column.name.replace('"', '""') + '"'
-                summary = (
-                    relation.aggregate(
-                        f"count({name}) AS nonnull, count(distinct {name}) AS distinct_values, "
-                        f"min({name}) AS minimum, max({name}) AS maximum"
+            if profile.columns:
+                agg_exprs = []
+                for idx, column in enumerate(profile.columns):
+                    quoted = '"' + column.name.replace('"', '""') + '"'
+                    agg_exprs.extend(
+                        [
+                            f"count({quoted}) AS __nn_{idx}",
+                            f"count(distinct {quoted}) AS __dc_{idx}",
+                            f"min({quoted}) AS __min_{idx}",
+                            f"max({quoted}) AS __max_{idx}",
+                        ]
                     )
+                all_stats = (
+                    relation.aggregate(", ".join(agg_exprs))
                     .to_arrow_table()
                     .to_pylist()[0]
                 )
-                values = [
-                    summary[key]
-                    for key in ("nonnull", "distinct_values", "minimum", "maximum")
-                ]
-                nonnull_values = (
-                    relation.filter(f"{name} IS NOT NULL")
-                    .project(name)
-                    .limit(100)
-                    .to_arrow_table()
-                    .to_pylist()
+                sample_100 = (
+                    relation.limit(100).to_arrow_table().to_pylist()
+                    if count > 0
+                    else []
                 )
+            else:
+                all_stats = {}
+                sample_100 = []
+            for idx, column in enumerate(profile.columns):
+                quoted = '"' + column.name.replace('"', '""') + '"'
+                nonnull = all_stats[f"__nn_{idx}"]
+                distinct_values = all_stats[f"__dc_{idx}"]
+                minimum = all_stats[f"__min_{idx}"]
+                maximum = all_stats[f"__max_{idx}"]
+                nonnull_values = [
+                    {column.name: row[column.name]}
+                    for row in sample_100
+                    if row.get(column.name) is not None
+                ]
+                # Fall back to a filtered column scan only for sparse columns whose
+                # first 100 rows had fewer non-null observations than available.
+                if nonnull > 0 and len(nonnull_values) < min(nonnull, 100):
+                    nonnull_values = (
+                        relation.filter(f"{quoted} IS NOT NULL")
+                        .project(quoted)
+                        .limit(100)
+                        .to_arrow_table()
+                        .to_pylist()
+                    )
                 inferred = profile_result([column.name], nonnull_values).columns[0]
                 column = column.model_copy(
                     update={
@@ -187,7 +212,7 @@ class ResultStore:
                         "temporal_kind": inferred.temporal_kind,
                     }
                 )
-                if values[1] > 30 and values[1] / max(count, 1) > 0.2:
+                if distinct_values > 30 and distinct_values / max(count, 1) > 0.2:
                     column = column.model_copy(
                         update={
                             "role_candidates": tuple(
@@ -200,11 +225,11 @@ class ResultStore:
                 summaries.append(
                     column.model_copy(
                         update={
-                            "non_null_count": values[0],
-                            "null_count": count - values[0],
-                            "distinct_count": values[1],
-                            "minimum": values[2],
-                            "maximum": values[3],
+                            "non_null_count": nonnull,
+                            "null_count": count - nonnull,
+                            "distinct_count": distinct_values,
+                            "minimum": minimum,
+                            "maximum": maximum,
                         }
                     )
                 )

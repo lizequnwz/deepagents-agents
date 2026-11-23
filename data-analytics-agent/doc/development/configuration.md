@@ -64,6 +64,14 @@ ANALYSIS_MAX_TOTAL_FIGURE_BYTES=3145728
 ANALYSIS_MAX_FIGURE_WIDTH=1600
 ANALYSIS_MAX_FIGURE_HEIGHT=1200
 
+# Model reasoning, context compaction, prompt caching, and checkpoint retention.
+COORDINATOR_REASONING_EFFORT=low
+SPECIALIST_REASONING_EFFORT=medium
+MODEL_MAX_INPUT_TOKENS=128000
+# Optional extended cache retention: e.g. "24h" (OpenAI Responses API) or "1h" (Bedrock).
+PROMPT_CACHE_RETENTION=
+CHECKPOINT_RETENTION_RUNS=5
+
 # Emergency framework limits, separate from active analysis time.
 COORDINATOR_MODEL_CALL_LIMIT=96
 COORDINATOR_TOOL_CALL_LIMIT=120

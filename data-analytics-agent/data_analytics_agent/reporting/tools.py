@@ -8,15 +8,153 @@ import json
 from langchain.tools import tool, ToolRuntime
 from data_analytics_agent.agents.text_to_sql.tools import _runtime_context
 from data_analytics_agent.reporting.schemas import (
-    ReportSpec,
-    ReportChartBlock,
-    ReportTableBlock,
     ReportAnalysisBlock,
+    ReportCalloutBlock,
+    ReportChartBlock,
     ReportMetricsBlock,
+    ReportNarrativeBlock,
+    ReportSpec,
+    ReportTableBlock,
     ResolvedDataAnalysis,
 )
 from data_analytics_agent.reporting.renderer import render_report
 from data_analytics_agent.evidence import EvidenceResolver
+
+
+def build_default_report_spec(
+    findings,
+    *,
+    title: str | None = None,
+    question: str = "",
+    dashboard_spec=None,
+    result_store=None,
+    thread_id: str = "",
+    source_id: str = "",
+    previous_report_id: str | None = None,
+) -> ReportSpec:
+    """Deterministically compile an evidence-backed ReportSpec with zero LLM calls."""
+    resolved_title = (
+        (title or "").strip()
+        or (dashboard_spec.title if dashboard_spec is not None else "")
+        or (findings.charts[0].title if findings.charts else "")
+        or (question.strip().splitlines()[0][:120] if question.strip() else "")
+        or "Analytical summary"
+    )[:200]
+    blocks: list = [
+        ReportNarrativeBlock(
+            title="Key findings",
+            body=findings.answer.strip() or "Supported analytical findings.",
+            emphasis="lead",
+        )
+    ]
+    if dashboard_spec is not None:
+        from data_analytics_agent.dashboard.schemas import (
+            ChartComponent,
+            MetricComponent,
+            TableComponent,
+            TextComponent,
+        )
+
+        metrics = []
+        for component in dashboard_spec.components:
+            if isinstance(component, MetricComponent):
+                has_rows = True
+                if result_store is not None:
+                    res = result_store.get(
+                        component.metric.result_id, thread_id, source_id=source_id
+                    )
+                    has_rows = res.row_count > component.metric.row_index
+                if has_rows:
+                    metrics.append(component.metric)
+                else:
+                    blocks.append(
+                        ReportNarrativeBlock(
+                            title=component.metric.label,
+                            body="No rows match the selected population.",
+                        )
+                    )
+            elif isinstance(component, ChartComponent):
+                if component.chart_id:
+                    blocks.append(
+                        ReportChartBlock(
+                            chart_id=component.chart_id,
+                            summary=component.title
+                            or "Supporting visual evidence for this view.",
+                        )
+                    )
+                elif component.empty_result_id:
+                    blocks.append(
+                        ReportTableBlock(
+                            result_id=component.empty_result_id,
+                            title=component.title or "No matching rows",
+                            row_limit=25,
+                        )
+                    )
+            elif isinstance(component, TableComponent):
+                blocks.append(
+                    ReportTableBlock(
+                        result_id=component.result_id,
+                        title=component.title,
+                        columns=component.columns,
+                        row_limit=component.row_limit,
+                    )
+                )
+            elif isinstance(component, TextComponent):
+                blocks.append(
+                    ReportNarrativeBlock(
+                        title=component.title,
+                        body=component.body,
+                    )
+                )
+        for index in range(0, len(metrics), 12):
+            blocks.insert(
+                1 + (index // 12),
+                ReportMetricsBlock(metrics=metrics[index : index + 12]),
+            )
+    else:
+        for chart in findings.charts:
+            blocks.append(
+                ReportChartBlock(
+                    chart_id=chart.chart_id,
+                    summary=chart.title,
+                )
+            )
+        for analysis in findings.analyses:
+            if analysis.analysis_id:
+                blocks.append(
+                    ReportAnalysisBlock(
+                        analysis_id=analysis.analysis_id,
+                        title=analysis.method[:160] or "Analytical evaluation",
+                        summary=analysis.answer[:5000] or "Analytical findings.",
+                    )
+                )
+        chart_result_ids = {chart.result_id for chart in findings.charts}
+        for ref in findings.results:
+            if ref.result_id not in chart_result_ids:
+                blocks.append(
+                    ReportTableBlock(
+                        result_id=ref.result_id,
+                        title=(ref.short_label or "Saved evidence")[:160],
+                        row_limit=25,
+                    )
+                )
+    if findings.assumptions:
+        blocks.append(
+            ReportCalloutBlock(
+                title="Assumptions and limitations",
+                variant="note",
+                body="\n".join(f"- {item}" for item in findings.assumptions),
+            )
+        )
+    return ReportSpec(
+        title=resolved_title,
+        subtitle=(dashboard_spec.description[:500] or None)
+        if dashboard_spec is not None and dashboard_spec.description
+        else None,
+        blocks=blocks[:50],
+        footer="Source completeness is unknown unless explicitly stated.",
+        previous_report_id=previous_report_id,
+    )
 
 
 def generate_report(

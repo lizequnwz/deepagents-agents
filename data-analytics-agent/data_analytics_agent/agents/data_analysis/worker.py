@@ -261,15 +261,23 @@ def main() -> int:
             target = output_path.parent / f"derived-{index}.parquet"
             pq.write_table(table, target)
             derived[name] = str(target)
-        from importlib.metadata import packages_distributions, version
         import platform
 
         imported = {name.split(".")[0] for name in sys.modules}
         runtime_versions = {"python": platform.python_version()}
-        for module, distributions in packages_distributions().items():
-            if module in imported:
-                for distribution in distributions:
-                    runtime_versions[distribution] = version(distribution)
+        precomputed = os.environ.get("ANALYTICS_ENV_VERSIONS")
+        if precomputed and Path(precomputed).is_file():
+            dist_map = json.loads(Path(precomputed).read_text(encoding="utf-8"))
+            for module in imported:
+                for distribution, dist_version in dist_map.get(module, ()):
+                    runtime_versions[distribution] = dist_version
+        else:
+            from importlib.metadata import packages_distributions, version
+
+            for module, distributions in packages_distributions().items():
+                if module in imported:
+                    for distribution in distributions:
+                        runtime_versions[distribution] = version(distribution)
         payload = {
             "ok": True,
             "runtime_versions": runtime_versions,

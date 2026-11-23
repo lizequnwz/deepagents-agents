@@ -58,6 +58,7 @@ class PythonExecutionResult(StrictModel):
     executed_python: str
     attempt: int
     runtime_versions: dict[str, str] = Field(default_factory=dict)
+    workflow_bundle_sha256: str | None = None
     workflow_sources: dict[str, str] = Field(default_factory=dict)
     outputs: list[AnalysisOutput] = Field(default_factory=list)
     output_datasets: dict[str, str] = Field(default_factory=dict)
@@ -72,6 +73,7 @@ class PythonExecutionResult(StrictModel):
         # Exact stdout/code remain in execution inspection, not repeated in model context.
         result.pop("executed_python", None)
         result.pop("runtime_versions", None)
+        result.pop("workflow_bundle_sha256", None)
         result.pop("workflow_sources", None)
         result["stdout"] = "\n".join(self.stdout.splitlines()[:10])[:2000]
         result["ok"] = self.error is None

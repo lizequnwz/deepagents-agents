@@ -325,14 +325,25 @@ Reusable application analysis procedures are captured per execution in steps/lib
             put(code_path, execution.executed_python)
             record = execution.model_dump(
                 mode="json",
-                exclude={"executed_python", "stderr", "stdout", "workflow_sources"},
+                exclude={
+                    "executed_python",
+                    "stderr",
+                    "stdout",
+                    "workflow_sources",
+                    "workflow_bundle_sha256",
+                },
             )
             library_path = f"steps/libraries/{index + 1:03}"
             put(
                 f"{library_path}/data_analytics_agent/__init__.py",
                 '"""Saved analytical workflow source."""\n',
             )
-            for name, content in execution.workflow_sources.items():
+            from data_analytics_agent.agents.data_analysis.runner import (
+                resolve_workflow_sources,
+            )
+
+            sources = resolve_workflow_sources(execution, services.storage)
+            for name, content in sources.items():
                 if Path(name).name != name or not name.endswith(".py"):
                     raise ValueError("Invalid analytical workflow source path.")
                 put(f"{library_path}/data_analytics_agent/analysis/{name}", content)

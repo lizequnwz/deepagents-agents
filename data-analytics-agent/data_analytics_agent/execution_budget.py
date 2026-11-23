@@ -58,8 +58,8 @@ def execution_budget_middleware(
 
 _PARTIAL_INSTRUCTION = (
     "The analysis call budget has ended. Do not retrieve or compute more data or "
-    "delegate new work. Inspect committed evidence, publish supported partial "
-    "findings with unresolved questions, and create their HTML report."
+    "delegate new work. Inspect committed evidence and call publish_findings "
+    "with partial=True, unresolved_questions, auto_report=True, and a concise report_title."
 )
 
 
@@ -69,6 +69,13 @@ class _PresentationModelLimit(ModelCallLimitMiddleware):
     def __init__(self, *, runs, coordinator, **kwargs):
         super().__init__(**kwargs)
         self.runs, self.coordinator = runs, coordinator
+
+    @staticmethod
+    def _already_instructed(state) -> bool:
+        return any(
+            isinstance(message, HumanMessage) and message.content == _PARTIAL_INSTRUCTION
+            for message in state.get("messages", [])
+        )
 
     @hook_config(can_jump_to=["end"])
     def before_model(self, state, runtime):
@@ -93,11 +100,9 @@ class _PresentationModelLimit(ModelCallLimitMiddleware):
             raise RuntimeError(
                 "Presentation model-call reserve exhausted. Saved evidence remains available."
             )
-        return (
-            {"messages": [HumanMessage(content=_PARTIAL_INSTRUCTION)]}
-            if not self.runs.get(run_id).findings
-            else None
-        )
+        if not self.runs.get(run_id).findings and not self._already_instructed(state):
+            return {"messages": [HumanMessage(content=_PARTIAL_INSTRUCTION)]}
+        return None
 
     @hook_config(can_jump_to=["end"])
     async def abefore_model(self, state, runtime):

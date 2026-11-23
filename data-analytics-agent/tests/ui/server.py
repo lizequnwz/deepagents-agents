@@ -403,40 +403,6 @@ class FixtureStream:
         return {"structured_response": self.response}
 
 
-class FixtureLayoutModel:
-    """Return a known layout over the real metadata-only prompt."""
-
-    def with_structured_output(self, _schema, *, method):
-        if method != "function_calling":
-            raise ValueError("Expected a structured layout request.")
-        return self
-
-    async def ainvoke(self, messages):
-        prompt = json.loads(messages[-1].content)
-        if set(prompt) != {"instruction", "components"}:
-            raise ValueError("The browser fixture may receive only layout metadata.")
-        metrics_first = prompt["instruction"] == "Lead with metrics and widen the table."
-        ordered = (
-            sorted(prompt["components"], key=lambda item: item["type"] != "metric")
-            if metrics_first
-            else reversed(prompt["components"])
-        )
-        spans = {"table": 3, "chart": 2} if metrics_first else {"chart": 2}
-        components = []
-        for item in ordered:
-            if set(item) != {"component_id", "type", "label", "span"}:
-                raise ValueError(
-                    "The browser fixture may receive only component metadata."
-                )
-            components.append(
-                {
-                    "component_id": item["component_id"],
-                    "span": spans.get(item["type"], 1),
-                }
-            )
-        return {"components": components}
-
-
 class FixtureAgent:
     """Exercise the normal run manager with deterministic tool artifacts."""
 
@@ -741,7 +707,6 @@ def main():
     from langchain_core.runnables import RunnableLambda
 
     from data_analytics_agent import transcription
-    from data_analytics_agent.dashboard import layout
 
     services, manifest = seed_services(
         args.storage, args.frontend_root, layout_fixtures=args.layout_fixtures
@@ -768,7 +733,6 @@ def main():
 
     transcription.whisper_transcriber = RunnableLambda(fixture_transcription)
     api.select_source = fixture_select_source
-    layout._build_chat_model = lambda _settings: FixtureLayoutModel()
     print(
         json.dumps(
             {"fixture_manifest": str(args.storage / "ui-manifest.json"), **manifest}

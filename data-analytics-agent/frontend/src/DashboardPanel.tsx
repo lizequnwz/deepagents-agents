@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { DashboardLayoutPreview } from "./DashboardLayoutPreview";
 import { DashboardWidget } from "./DashboardWidget";
 import EvidencePanel from "./EvidencePanel";
 import {
@@ -74,10 +73,6 @@ export default function DashboardPanel({
   const [addingFilter, setAddingFilter] = useState(false);
   const [drill, setDrill] = useState<DashboardComponent | null>(null);
   const [drillQuestion, setDrillQuestion] = useState("");
-  const [previewRevisionId, setPreviewRevisionId] = useState<string | null>(null);
-  const [previewError, setPreviewError] = useState("");
-  const previewButton = useRef<HTMLButtonElement>(null);
-  const restorePreviewFocus = useRef(false);
   const revision = dashboard?.revision;
   const mounted = useRef(true);
   const identity = `${threadId}:${revision?.revision_id ?? answer?.report?.report_id ?? ""}:${runId ?? ""}`;
@@ -118,18 +113,7 @@ export default function DashboardPanel({
     setAddingFilter(false);
     setDrill(null);
     setError("");
-    setPreviewRevisionId((openRevision) => openRevision === revision?.revision_id ? openRevision : null);
   }, [revision?.revision_id, answer?.report?.report_id]);
-  useEffect(() => {
-    if (previewRevisionId === null && restorePreviewFocus.current) {
-      restorePreviewFocus.current = false;
-      previewButton.current?.focus();
-    }
-  }, [previewRevisionId]);
-  function closePreview() {
-    restorePreviewFocus.current = true;
-    setPreviewRevisionId(null);
-  }
   async function perform(
     action: "filter" | "refresh" | "drill",
     extra: Record<string, unknown> = {},
@@ -315,25 +299,9 @@ export default function DashboardPanel({
       />
     );
   }
-  if (dashboard && revision?.report_id && previewRevisionId === revision.revision_id) {
-    return (
-      <DashboardLayoutPreview
-        key={`${threadId}:${revision.revision_id}`}
-        threadId={threadId}
-        dashboard={dashboard}
-        onClose={closePreview}
-        onFailure={(description, stale) => {
-          setPreviewError(description);
-          closePreview();
-          if (stale) onReload();
-        }}
-      />
-    );
-  }
   return (
     <div className="dashboard-panel">
       {error && <Notice error>{error}</Notice>}
-      {previewError && <Notice error>{previewError}</Notice>}
       {dashboard && revision ? (
         <>
           <div className="canvas-heading dashboard-heading">
@@ -354,19 +322,6 @@ export default function DashboardPanel({
               {description.length > 220 && <details className="dashboard-scope"><summary>Scope and method</summary><p>{description}</p></details>}
             </div>
             <div className="button-group">
-              {revision.report_id && (
-                <button
-                  ref={previewButton}
-                  type="button"
-                  onClick={() => {
-                    setPreviewError("");
-                    setPreviewRevisionId(revision.revision_id);
-                  }}
-                >
-                  <LayoutDashboard size={15} aria-hidden="true" />
-                  Preview layout
-                </button>
-              )}
               <button disabled={disabled} onClick={() => setEditing(!editing)}>
                 <Pencil size={15} aria-hidden="true" />
                 Edit view

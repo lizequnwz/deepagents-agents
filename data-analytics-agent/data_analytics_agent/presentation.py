@@ -96,15 +96,27 @@ def resolve_answer(response, *, thread_id, source_id, results, analyses, runs):
     )
 
 
-def create_presentation_tools(results, analyses, runs, conversations, *, source_id):
+def create_presentation_tools(
+    results, analyses, runs, conversations, *, source_id, reports=None
+):
     from data_analytics_agent.schemas import CoordinatorResponse
 
     @tool
-    def publish_findings(findings: CoordinatorResponse, runtime: ToolRuntime) -> dict:
-        """Publish final supported findings before building the required report.
+    def publish_findings(
+        findings: CoordinatorResponse,
+        runtime: ToolRuntime,
+        auto_report: bool = False,
+        report_title: str | None = None,
+    ) -> dict:
+        """Publish final supported findings over saved evidence.
 
         Include ordered chart_ids and analysis_ids, all material dataset IDs,
         and explicit partial/unresolved_questions if analysis is incomplete.
+        For standard answers (scalars, rankings, charts, non-dashboard turns),
+        set auto_report=True (with an optional report_title) to publish and
+        deterministically generate the HTML export in one step without calling
+        create_report. Leave auto_report=False when building a dashboard next or
+        when the user explicitly requested a custom editorial report layout.
         """
         context = _runtime_context(runtime)
         try:
@@ -141,9 +153,46 @@ def create_presentation_tools(results, analyses, runs, conversations, *, source_
             runs.publish(context.run_id, answer)
         except (PendingCorrections, ValueError) as exc:
             raise ToolException(str(exc)) from exc
+        has_evidence = bool(answer.results or answer.analyses or answer.charts)
+        dashboard_requested = bool(
+            runs.storage.get("dashboard_requests", context.run_id, dict)
+        )
+        if auto_report and reports is not None and has_evidence and not dashboard_requested:
+            from data_analytics_agent.reporting.tools import (
+                build_default_report_spec,
+                generate_report,
+            )
+
+            spec = build_default_report_spec(
+                answer,
+                title=report_title,
+                question=context.question,
+                result_store=results,
+                thread_id=context.thread_id,
+                source_id=source_id,
+                previous_report_id=runs.get(context.run_id).previous_report_id,
+            )
+            runs.save_report_spec(context.run_id, spec.model_dump(mode="json"))
+            runs.set_phase(context.run_id, "preparing_report")
+            artifact = generate_report(
+                spec,
+                thread_id=context.thread_id,
+                source_id=source_id,
+                result_store=results,
+                analysis_store=analyses,
+                run_store=runs,
+                report_store=reports,
+                findings=answer,
+            )
+            runs.attach_report(context.run_id, artifact.reference())
+            return {
+                "ok": True,
+                "report": artifact.reference().model_dump(mode="json"),
+                "message": "Findings and deterministic report are ready. Turn complete.",
+            }
         return {
             "ok": True,
-            "message": "Findings are visible. Create their HTML report now.",
+            "message": "Findings are visible. Create their dashboard or HTML report now.",
         }
 
     @tool
@@ -193,9 +242,9 @@ def create_list_conversation_charts_tool(runs, *, source_id):
                     "previous_chart_id",
                 )
             }
-            for entry in runs.storage.load("charts", dict).values()
-            if entry["thread_id"] == context.thread_id
-            and entry["source_id"] == source_id
+            for entry in runs.storage.load_matching(
+                "charts", dict, thread_id=context.thread_id, source_id=source_id
+            ).values()
         ]
         offset, limit = max(0, offset), max(1, min(limit, 50))
         return {"total": len(charts), "charts": charts[offset : offset + limit]}

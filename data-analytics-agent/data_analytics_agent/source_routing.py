@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from threading import Lock
+from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -14,6 +16,26 @@ from data_analytics_agent.schemas import StrictModel
 
 
 _ROUTING_TIMEOUT_SECONDS = 12
+_DEFAULT_BUILD_CHAT_MODEL = _build_chat_model
+_ROUTER_MODEL_LOCK = Lock()
+_ROUTER_MODEL_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def _router_model(settings: Settings) -> Any:
+    """Reuse a low-effort routing model while respecting test monkeypatches."""
+    if _build_chat_model is not _DEFAULT_BUILD_CHAT_MODEL:
+        return _build_chat_model(settings)
+    key = (settings.model_provider, settings.model)
+    with _ROUTER_MODEL_LOCK:
+        model = _ROUTER_MODEL_CACHE.get(key)
+        if model is None:
+            model = _build_chat_model(
+                settings,
+                reasoning_effort="low",
+                prompt_cache_key="daa:source-router",
+            )
+            _ROUTER_MODEL_CACHE[key] = model
+        return model
 _SOURCE_GUIDANCE = re.compile(
     r"""
     (?:
@@ -82,7 +104,7 @@ async def select_source(
         ),
     ]
     try:
-        model = _build_chat_model(settings)
+        model = _router_model(settings)
         selector = model.with_structured_output(
             _SourceSelection, method="function_calling"
         )

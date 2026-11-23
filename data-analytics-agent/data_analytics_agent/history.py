@@ -93,6 +93,9 @@ async def delete_history(services, thread_ids: set[str]) -> dict:
             connection.executemany(
                 "DELETE FROM tool_commits WHERE run_id=?", [(key,) for key in run_ids]
             )
+            connection.executemany(
+                "DELETE FROM run_events WHERE run_id=?", [(key,) for key in run_ids]
+            )
         for store in (
             services.conversations,
             services.runs,

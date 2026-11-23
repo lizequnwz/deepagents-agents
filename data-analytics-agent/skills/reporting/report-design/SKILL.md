@@ -1,6 +1,6 @@
 ---
 name: report-design
-description: Compose the required polished HTML report from published findings and saved evidence.
+description: Compose a custom editorial HTML report layout or repair a rejected report spec. Standard answers and dashboards render automatically via auto_report=True without loading this skill.
 ---
 
 # Report design

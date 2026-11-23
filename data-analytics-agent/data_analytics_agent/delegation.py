@@ -1,29 +1,70 @@
-"""Bounded native subagent calls with isolated analytical execution ownership."""
+"""Bounded native subagent calls with per-run concurrency isolation."""
+
+from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
+from weakref import WeakKeyDictionary
 
 from langchain.agents.middleware import AgentMiddleware
-from langgraph.types import Command
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.types import Command
 
 
 class DelegationMiddleware(AgentMiddleware):
-    """Use the framework's task/checkpoint machinery; limit concurrent assignments."""
+    """Use the framework's task/checkpoint machinery; limit concurrent assignments per run."""
 
-    def __init__(self, runs, parallel_analyses):
+    def __init__(self, runs, parallel_analyses: int):
         self.runs = runs
-        self.analysis_slots = BoundedSemaphore(parallel_analyses)
-        self.source_slot = BoundedSemaphore(1)
+        self.parallel_analyses = max(1, int(parallel_analyses))
+        self._lock = Lock()
+        self._sync_slots: dict[tuple[str, str], BoundedSemaphore] = {}
+        self._async_slots: WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Semaphore]
+        ] = WeakKeyDictionary()
 
-    def _slot(self, request):
+    @staticmethod
+    def _slot_kind(request) -> str | None:
         if request.tool_call["name"] != "task":
             return None
         specialist = request.tool_call["args"].get("subagent_type")
-        return (
-            self.analysis_slots if specialist == "data-analysis" else self.source_slot
-        )
+        return "analysis" if specialist == "data-analysis" else "source"
+
+    def _capacity(self, kind: str) -> int:
+        return self.parallel_analyses if kind == "analysis" else 1
+
+    def _sync_slot(self, run_id: str, kind: str) -> BoundedSemaphore:
+        key = (run_id, kind)
+        with self._lock:
+            slot = self._sync_slots.get(key)
+            if slot is None:
+                if len(self._sync_slots) >= 256:
+                    self._sync_slots.clear()
+                slot = BoundedSemaphore(self._capacity(kind))
+                self._sync_slots[key] = slot
+            return slot
+
+    def _async_slot(self, run_id: str, kind: str) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        loop_slots = self._async_slots.get(loop)
+        if loop_slots is None:
+            loop_slots = {}
+            self._async_slots[loop] = loop_slots
+        key = (run_id, kind)
+        slot = loop_slots.get(key)
+        if slot is None:
+            if len(loop_slots) >= 256:
+                idle_keys = [
+                    existing
+                    for existing, sem in loop_slots.items()
+                    if not sem.locked() and not getattr(sem, "_waiters", None)
+                ]
+                for existing in idle_keys[:128]:
+                    loop_slots.pop(existing, None)
+            slot = asyncio.Semaphore(self._capacity(kind))
+            loop_slots[key] = slot
+        return slot
 
     @staticmethod
     def _missing_parallel_plan(request):
@@ -51,8 +92,9 @@ class DelegationMiddleware(AgentMiddleware):
     @staticmethod
     def _result(result):
         if isinstance(result, Command) and isinstance(result.update, dict):
-            # The coordinator owns these fields. Native tasks otherwise echo them
-            # back, producing conflicting writes when two assignments complete.
+            # The coordinator owns these fields. DeepAgents 0.7 SubAgentMiddleware
+            # forwards state_schema (not context_schema) to subagents and echoes
+            # non-private keys back, which would cause parallel write conflicts.
             result = replace(
                 result,
                 update={
@@ -72,35 +114,37 @@ class DelegationMiddleware(AgentMiddleware):
     def wrap_tool_call(self, request, handler):
         if reminder := self._missing_parallel_plan(request):
             return reminder
-        slot = self._slot(request)
-        if slot is None:
+        kind = self._slot_kind(request)
+        if kind is None:
             return handler(request)
-        with slot:
-            if reason := self.runs.analysis_stop_reason(request.state["run_id"]):
-                return ToolMessage(
-                    content=reason, tool_call_id=request.tool_call["id"], status="error"
-                )
-            if self.runs.cancel_event(request.state["run_id"]).is_set():
-                raise InterruptedError("Run stopped before assignment.")
+        run_id = request.state.get("run_id") or "__default__"
+        with self._sync_slot(run_id, kind):
+            if self.runs is not None:
+                if reason := self.runs.analysis_stop_reason(run_id):
+                    return ToolMessage(
+                        content=reason,
+                        tool_call_id=request.tool_call["id"],
+                        status="error",
+                    )
+                if self.runs.cancel_event(run_id).is_set():
+                    raise InterruptedError("Run stopped before assignment.")
             return self._result(handler(request))
 
     async def awrap_tool_call(self, request, handler):
         if reminder := self._missing_parallel_plan(request):
             return reminder
-        slot = self._slot(request)
-        if slot is None:
+        kind = self._slot_kind(request)
+        if kind is None:
             return await handler(request)
-        # Nonblocking acquisition is cancellation-safe: no background acquire can
-        # take a slot after the awaiting task has already been cancelled.
-        while not slot.acquire(blocking=False):
-            await asyncio.sleep(0.05)
-        try:
-            if reason := self.runs.analysis_stop_reason(request.state["run_id"]):
-                return ToolMessage(
-                    content=reason, tool_call_id=request.tool_call["id"], status="error"
-                )
-            if self.runs.cancel_event(request.state["run_id"]).is_set():
-                raise InterruptedError("Run stopped before assignment.")
+        run_id = request.state.get("run_id") or "__default__"
+        async with self._async_slot(run_id, kind):
+            if self.runs is not None:
+                if reason := self.runs.analysis_stop_reason(run_id):
+                    return ToolMessage(
+                        content=reason,
+                        tool_call_id=request.tool_call["id"],
+                        status="error",
+                    )
+                if self.runs.cancel_event(run_id).is_set():
+                    raise InterruptedError("Run stopped before assignment.")
             return self._result(await handler(request))
-        finally:
-            slot.release()

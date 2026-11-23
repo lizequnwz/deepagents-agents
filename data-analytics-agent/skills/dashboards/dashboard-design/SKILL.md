@@ -33,8 +33,11 @@ refresh remains a separate governed retrieval operation.
 
 Create purposeful charts before publication. Select the final result, chart and
 analysis IDs in publish_findings. Then call create_dashboard with DashboardSpec
-JSON before create_report. The dashboard becomes visible only after its report
-succeeds. A dashboard does not replace the required HTML report.
+JSON and `auto_report=True` so the matching HTML export is generated
+deterministically in the same step without calling create_report separately.
+For layout-only or title-only edits on an existing dashboard (reordering panels,
+changing spans, or renaming), call `update_dashboard_view` directly instead of
+re-running SQL or republishing findings.
 
 Use stable component IDs, concise titles and a small useful set of components.
 Prefer a metric row, one or two useful charts, and an inspectable evidence table.
@@ -64,7 +67,7 @@ Components have id, type and span (1, 2 or 3):
 - metric: metric uses the existing ReportMetric binding (label, result_id,
   column, row_index, number_format, optional declared prefix/suffix).
 - chart: chart_id selects an existing published chart.
-- table: result_id, selected columns and row_limit (at most ten rows).
+- table: result_id, selected columns and row_limit (default 25, up to 500 rows for full UI tables — never split a small table like 12 months into separate SQL queries).
 - text: body provides a concise supported explanation.
 
 A filter has id, label, kind (category or date_range), description,

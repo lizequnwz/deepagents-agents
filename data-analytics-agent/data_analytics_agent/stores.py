@@ -73,7 +73,15 @@ class DataAnalysisStore:
         analysis: DataAnalysisResult,
     ) -> SavedDataAnalysis:
         analysis_id = str(uuid4())
-        authoritative = analysis.model_copy(update={"analysis_id": analysis_id})
+        compact_executions = [
+            execution.model_copy(update={"workflow_sources": {}})
+            if execution.workflow_bundle_sha256 and execution.workflow_sources
+            else execution
+            for execution in analysis.executions
+        ]
+        authoritative = analysis.model_copy(
+            update={"analysis_id": analysis_id, "executions": compact_executions}
+        )
         saved = SavedDataAnalysis(
             analysis_id=analysis_id,
             thread_id=thread_id,
@@ -254,6 +262,23 @@ class ConversationStore:
         with self._lock:
             return thread_id in self._items
 
+    def _persist_conversation(self, thread_id: str, item: _Conversation) -> None:
+        """Persist conversation turns without duplicating append-only run_events."""
+        compact_turns = [
+            turn.model_copy(update={"activities": []})
+            if turn.run_id and turn.activities and self.storage.has_run_events(turn.run_id)
+            else turn
+            for turn in item.turns
+        ]
+        persisted = _Conversation(
+            thread_id=item.thread_id,
+            source_id=item.source_id,
+            turns=compact_turns,
+            run_ids=list(item.run_ids),
+            active_run_id=item.active_run_id,
+        )
+        self.storage.put("conversations", thread_id, persisted, _Conversation)
+
     def get(self, thread_id: str) -> ConversationResponse:
         from data_analytics_agent.presentation_edits import current_presentation
 
@@ -261,19 +286,27 @@ class ConversationStore:
             item = self._items.get(thread_id)
             if item is None:
                 raise StoreNotFound(thread_id)
+            hydrated_turns = []
+            for turn in item.turns:
+                activities = turn.activities
+                if not activities and turn.run_id:
+                    activities = self.storage.load_run_events(
+                        turn.run_id, ActivityEvent
+                    )
+                hydrated_turns.append(
+                    turn.model_copy(
+                        update={
+                            "activities": activities,
+                            "answer": current_presentation(
+                                self.storage, turn.run_id, turn.answer
+                            ),
+                        }
+                    )
+                )
             return ConversationResponse(
                 thread_id=item.thread_id,
                 source_id=item.source_id,
-                turns=[
-                    turn.model_copy(
-                        update={
-                            "answer": current_presentation(
-                                self.storage, turn.run_id, turn.answer
-                            )
-                        }
-                    )
-                    for turn in item.turns
-                ],
+                turns=hydrated_turns,
                 run_ids=list(item.run_ids),
                 active_run_id=item.active_run_id,
             )
@@ -283,7 +316,7 @@ class ConversationStore:
             item = self._items[thread_id]
             if run_id not in item.run_ids:
                 item.run_ids.append(run_id)
-            self.storage.put("conversations", thread_id, item)
+            self._persist_conversation(thread_id, item)
 
     def begin_run(self, thread_id: str, run_id: str) -> None:
         with self._lock:
@@ -295,7 +328,7 @@ class ConversationStore:
             if run_id not in item.run_ids:
                 item.run_ids.append(run_id)
             item.active_run_id = run_id
-            self.storage.put("conversations", thread_id, item)
+            self._persist_conversation(thread_id, item)
 
     def complete_run(self, thread_id: str, run_id: str, turn: ChatTurn) -> None:
         with self._lock:
@@ -308,14 +341,14 @@ class ConversationStore:
             positions = {key: index for index, key in enumerate(item.run_ids)}
             item.turns.sort(key=lambda saved: positions.get(saved.run_id, -1))
             item.active_run_id = None
-            self.storage.put("conversations", thread_id, item)
+            self._persist_conversation(thread_id, item)
 
     def fail_run(self, thread_id: str, run_id: str) -> None:
         with self._lock:
             item = self._items.get(thread_id)
             if item is not None and item.active_run_id == run_id:
                 item.active_run_id = None
-                self.storage.put("conversations", thread_id, item)
+                self._persist_conversation(thread_id, item)
 
     def list(self):
         return [self.get(key) for key in reversed(list(self._items))]
@@ -324,7 +357,7 @@ class ConversationStore:
         self.storage.put("investigations", thread_id, record, dict)
 
     def investigation(self, thread_id: str):
-        return self.storage.load("investigations", dict).get(thread_id, {})
+        return self.storage.get("investigations", thread_id, dict) or {}
 
 
 @dataclass
@@ -484,8 +517,35 @@ class RunStore:
     ) -> None:
         self.storage = storage or LocalStorage()
         self._items = self.storage.load("runs", _Run)
+        all_events = self.storage.load_all_run_events(ActivityEvent)
+        for run_id, events in all_events.items():
+            if run_id in self._items and events:
+                self._items[run_id].events = events
         self._lock = RLock()
         self._clock = clock
+        self._subscribers: dict[str, set[tuple[Any, Any]]] = {}
+
+    def subscribe(self, run_id: str, loop: Any, event: Any) -> None:
+        """Register an asyncio.Event to wake immediately on run mutations."""
+        with self._lock:
+            self._subscribers.setdefault(run_id, set()).add((loop, event))
+
+    def unsubscribe(self, run_id: str, loop: Any, event: Any) -> None:
+        with self._lock:
+            listeners = self._subscribers.get(run_id)
+            if listeners:
+                listeners.discard((loop, event))
+                if not listeners:
+                    self._subscribers.pop(run_id, None)
+
+    def notify(self, run_id: str) -> None:
+        with self._lock:
+            listeners = list(self._subscribers.get(run_id, ()))
+        for loop, event in listeners:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
 
     def forget_conversations(self, thread_ids: set[str]) -> None:
         """Evict records after durable history deletion."""
@@ -812,9 +872,29 @@ class RunStore:
     def get_python_execution(
         self,
         run_id: str,
+        *,
+        hydrate_workflow_sources: bool = True,
     ) -> list[PythonExecutionResult]:
         with self._lock:
-            return list(self._get_mutable(run_id).python_executions)
+            executions = list(self._get_mutable(run_id).python_executions)
+        if not hydrate_workflow_sources:
+            return executions
+        from data_analytics_agent.agents.data_analysis.runner import (
+            resolve_workflow_sources,
+        )
+
+        return [
+            execution.model_copy(
+                update={
+                    "workflow_sources": resolve_workflow_sources(
+                        execution, self.storage
+                    )
+                }
+            )
+            if execution.workflow_bundle_sha256 and not execution.workflow_sources
+            else execution
+            for execution in executions
+        ]
 
     @persist_run
     def begin_assignment(self, run_id, assignment_id, specialist, brief):
@@ -906,7 +986,6 @@ class RunStore:
                         }
         raise StoreNotFound(result.result_id)
 
-    @persist_run
     def add_event(
         self,
         run_id: str,
@@ -930,7 +1009,95 @@ class RunStore:
                 duration_ms=duration_ms,
             )
             item.events.append(event)
+            self.storage.append_run_event(run_id, event.id, event, ActivityEvent)
+        self.notify(run_id)
+        return event
+
+    @persist_run
+    def record_tool_start(
+        self,
+        run_id: str,
+        invocation_id: str,
+        *,
+        agent: str,
+        label: str,
+        tool: ActivityTool,
+    ) -> ActivityEvent:
+        """Atomically record tool start metrics + append-only event with one run save."""
+        with self._lock:
+            item = self._get_mutable(run_id)
+            normalized_agent = agent or "unknown"
+            if invocation_id not in item.pending_tool_calls:
+                self._agent(item, normalized_agent).tool_calls += 1
+                item.pending_tool_calls[invocation_id] = _PendingCall(
+                    agent=normalized_agent,
+                    started_at=self._clock(),
+                )
+            event = ActivityEvent(
+                id=len(item.events) + 1,
+                kind="tool",
+                label=label,
+                phase="started",
+                agent=normalized_agent,
+                tool=tool,
+            )
+            item.events.append(event)
+            self.storage.append_run_event(run_id, event.id, event, ActivityEvent)
             return event
+
+    @persist_run
+    def record_tool_finish(
+        self,
+        run_id: str,
+        invocation_id: str,
+        *,
+        agent: str,
+        label: str,
+        phase: str,
+        failed: bool,
+        tool: ActivityTool,
+        evaluation: dict[str, Any] | None = None,
+    ) -> tuple[int, ActivityEvent]:
+        """Atomically record tool finish metrics, optional eval receipt, and event."""
+        with self._lock:
+            item = self._get_mutable(run_id)
+            now = self._clock()
+            pending = item.pending_tool_calls.pop(invocation_id, None)
+            if pending is None:
+                normalized_agent = agent or "unknown"
+                self._agent(item, normalized_agent).tool_calls += 1
+                pending = _PendingCall(agent=normalized_agent, started_at=now)
+            metrics = self._agent(item, pending.agent)
+            duration = max(0.0, now - pending.started_at)
+            metrics.tool_seconds += duration
+            if failed:
+                metrics.tool_call_errors += 1
+            duration_ms = _rounded_ms(duration)
+            if evaluation is not None:
+                diagnostics = self._run_diagnostics(item, now)
+                receipt = dict(evaluation)
+                receipt.update(
+                    agent=agent,
+                    duration_ms=duration_ms,
+                    active_ms=diagnostics.active_ms,
+                    model_ms=diagnostics.model_ms,
+                    input_tokens=diagnostics.tokens.input_tokens
+                    if not diagnostics.token_usage_partial
+                    else None,
+                )
+                item.evaluation_receipts.append(receipt)
+            event = ActivityEvent(
+                id=len(item.events) + 1,
+                kind="tool",
+                label=label,
+                phase=phase,
+                agent=agent,
+                duration_ms=duration_ms,
+                tool=tool,
+            )
+            item.events.append(event)
+            self.storage.append_run_event(run_id, event.id, event, ActivityEvent)
+            return duration_ms, event
 
     @persist_run
     def set_debug_state(

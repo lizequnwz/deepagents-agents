@@ -11,7 +11,10 @@ from data_analytics_agent.steering import PendingCorrections
 from data_analytics_agent.diagnostics import RunDiagnosticsCallback
 from data_analytics_agent.presentation import resolve_answer
 from data_analytics_agent.reporting.schemas import ReportReference, ReportSpec
-from data_analytics_agent.reporting.tools import generate_report
+from data_analytics_agent.reporting.tools import (
+    build_default_report_spec,
+    generate_report,
+)
 from data_analytics_agent.dashboard.store import DashboardStore
 from data_analytics_agent.schemas import (
     CoordinatorResponse,
@@ -23,6 +26,10 @@ from data_analytics_agent.schemas import (
 
 class AnalysisBudgetEnded(TimeoutError):
     pass
+
+
+_RECENT_FULL_TURNS = 3
+_COMPACT_ANSWER_MAX_CHARS = 600
 
 
 class RunManager:
@@ -39,6 +46,8 @@ class RunManager:
         agent_resolver=None,
         source_resolver=None,
         catalog_version_resolver=None,
+        checkpointer_resolver=None,
+        checkpoint_retention_runs=5,
         python_execution_limits=None,
         presentation_budget_seconds=120,
         require_sql_approval=False,
@@ -52,10 +61,37 @@ class RunManager:
             source_resolver,
         )
         self.catalog_version_resolver = catalog_version_resolver
+        self.checkpointer_resolver = checkpointer_resolver
+        self.checkpoint_retention_runs = max(1, int(checkpoint_retention_runs))
         self.python_execution_limits = python_execution_limits
         self.presentation_budget_seconds = presentation_budget_seconds
         self.require_sql_approval = require_sql_approval
         self.tasks = {}
+
+    async def _prune_completed_checkpoints(self, thread_id: str) -> None:
+        """Delete oldest completed run checkpoints beyond the retention window."""
+        checkpointer = (
+            self.checkpointer_resolver() if self.checkpointer_resolver else None
+        )
+        if checkpointer is None or not hasattr(checkpointer, "adelete_thread"):
+            return
+        try:
+            conversation = self.conversations.get(thread_id)
+        except StoreNotFound:
+            return
+        completed_runs = []
+        for candidate_id in conversation.run_ids:
+            try:
+                if self.runs.get(candidate_id).status == RunStatus.COMPLETED:
+                    completed_runs.append(candidate_id)
+            except StoreNotFound:
+                continue
+        excess = completed_runs[: -self.checkpoint_retention_runs]
+        for old_run_id in excess:
+            try:
+                await checkpointer.adelete_thread(old_run_id)
+            except Exception:
+                continue
 
     def _graph(self, source_id):
         return self.agent_resolver(source_id) if self.agent_resolver else self.agent
@@ -72,9 +108,13 @@ class RunManager:
         conversation = self.conversations.get(run.thread_id)
         messages = []
         completed = {turn.run_id: turn for turn in conversation.turns}
+        prior_ids = []
         for prior_id in conversation.run_ids:
             if prior_id == run_id:
                 break
+            prior_ids.append(prior_id)
+        compact_before = max(0, len(prior_ids) - _RECENT_FULL_TURNS)
+        for index, prior_id in enumerate(prior_ids):
             turn = completed.get(prior_id)
             if turn is None:
                 prior = self.runs.get(prior_id)
@@ -97,6 +137,20 @@ class RunManager:
                     corrections=prior.corrections,
                 )
 
+            if index < compact_before:
+                answer_text = turn.answer.answer
+                if len(answer_text) > _COMPACT_ANSWER_MAX_CHARS:
+                    answer_text = (
+                        answer_text[:_COMPACT_ANSWER_MAX_CHARS] + "… [compacted]"
+                    )
+                turn_results = [
+                    {"result_id": r.result_id, "short_label": r.short_label}
+                    for r in turn.answer.results
+                ]
+            else:
+                answer_text = turn.answer.answer
+                turn_results = [r.model_dump(mode="json") for r in turn.answer.results]
+
             messages += [
                 {"role": "user", "content": turn.user_message},
                 *({"role": "user", "content": c.message} for c in turn.corrections),
@@ -104,10 +158,8 @@ class RunManager:
                     "role": "assistant",
                     "content": json.dumps(
                         {
-                            "answer": turn.answer.answer,
-                            "results": [
-                                r.model_dump(mode="json") for r in turn.answer.results
-                            ],
+                            "answer": answer_text,
+                            "results": turn_results,
                             "analysis_ids": [
                                 a.analysis_id for a in turn.answer.analyses
                             ],
@@ -156,7 +208,7 @@ class RunManager:
             messages.append(
                 {
                     "role": "user",
-                    "content": "Requested output: a saved dashboard and its HTML report. Load dashboard-design. Publish findings, call create_dashboard with their evidence, then create_report before completion.",
+                    "content": "Requested output: a saved interactive dashboard and its matching report. Load dashboard-design. Publish findings, then call create_dashboard with their evidence and auto_report=True before completion.",
                 }
             )
         if dashboard_context := self.runs.storage.get(
@@ -328,6 +380,7 @@ class RunManager:
             if artifact is not None:
                 self.runs.attach_report(run_id, artifact.reference())
                 self._finish(run_id, run.findings)
+                await self._prune_completed_checkpoints(run.thread_id)
             else:
                 repair_reason = "The required report has not been created."
         except (asyncio.CancelledError, InterruptedError):
@@ -418,20 +471,32 @@ class RunManager:
         if self.catalog_version_resolver:
             self.runs.bind_catalog(run_id, self.catalog_version_resolver(run.source_id))
         graph = self._graph(run.source_id)
-        stream = await graph.astream_events(
-            agent_input,
-            config={
-                "configurable": {"thread_id": run_id},
-                "callbacks": [RunDiagnosticsCallback(self.runs, run_id)],
-            },
-            version="v3",
-        )
-        async for _event in stream:
-            # The callback records tool identities from framework metadata; stream
-            # namespaces contain execution IDs, not reliable specialist names.
-            pass
-        if await stream.interrupted():
-            interrupts = await stream.interrupts()
+        config = {
+            "configurable": {"thread_id": run_id},
+            "callbacks": [RunDiagnosticsCallback(self.runs, run_id)],
+        }
+        if hasattr(graph, "ainvoke"):
+            output = await graph.ainvoke(agent_input, config=config)
+            interrupts = (
+                list(output.get("__interrupt__") or ())
+                if isinstance(output, dict)
+                else []
+            )
+        else:
+            stream = await graph.astream_events(
+                agent_input,
+                config=config,
+                version="v3",
+            )
+            async for _event in stream:
+                # The callback records tool identities from framework metadata; stream
+                # namespaces contain execution IDs, not reliable specialist names.
+                pass
+            interrupts = (
+                list(await stream.interrupts()) if await stream.interrupted() else []
+            )
+            output = None if interrupts else await stream.output()
+        if interrupts:
             for item in interrupts:
                 value = getattr(item, "value", None)
                 if isinstance(value, dict) and value.get("kind") == "clarification":
@@ -456,7 +521,6 @@ class RunManager:
             )
             self.runs.require_approval(run_id, approval)
             return
-        output = await stream.output()
         answer = self.runs.get(run_id).findings
         if answer is None:
             response = output.get("structured_response") if output else None
@@ -470,7 +534,44 @@ class RunManager:
                 analyses=self.analyses,
                 runs=self.runs,
             )
+            # Safety net: if the coordinator returned a data-backed CoordinatorResponse
+            # directly without calling publish_findings, publish and render the
+            # deterministic report so the run completes cleanly instead of failing.
+            has_evidence = bool(answer.results or answer.analyses or answer.charts)
+            dashboard_requested = bool(
+                self.runs.storage.get("dashboard_requests", run_id, dict)
+                or self.dashboards.action_for_run(run_id)
+            )
+            if (
+                has_evidence
+                and not dashboard_requested
+                and self.reports is not None
+                and self.runs.report_reference(run_id) is None
+            ):
+                self.runs.publish(run_id, answer)
+                spec = build_default_report_spec(
+                    answer,
+                    question=run.question,
+                    result_store=self.results,
+                    thread_id=run.thread_id,
+                    source_id=run.source_id,
+                    previous_report_id=run.previous_report_id,
+                )
+                self.runs.save_report_spec(run_id, spec.model_dump(mode="json"))
+                self.runs.set_phase(run_id, "preparing_report")
+                artifact = generate_report(
+                    spec,
+                    thread_id=run.thread_id,
+                    source_id=run.source_id,
+                    result_store=self.results,
+                    analysis_store=self.analyses,
+                    run_store=self.runs,
+                    report_store=self.reports,
+                    findings=answer,
+                )
+                self.runs.attach_report(run_id, artifact.reference())
         self._finish(run_id, answer)
+        await self._prune_completed_checkpoints(run.thread_id)
 
     async def _consume_with_budget(
         self, run_id, agent_input, *, presentation_only=False
@@ -541,7 +642,7 @@ class RunManager:
                         "messages": [
                             {
                                 "role": "user",
-                                "content": "The active analysis budget has ended. Stop computation. Inspect committed saved artifacts and execution outputs, publish only supported partial findings with unresolved questions, and create their HTML report now.",
+                                "content": "The active analysis budget has ended. Stop computation. Inspect committed saved artifacts and execution outputs, and call publish_findings with partial=True, unresolved_questions, auto_report=True, and a concise report_title now.",
                             }
                         ]
                     },

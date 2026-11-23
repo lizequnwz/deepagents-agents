@@ -20,7 +20,7 @@ from data_analytics_agent.semantic import (
     render_semantic_overview,
 )
 
-CONTEXT_BUDGET = 12_000
+CONTEXT_BUDGET = 48_000
 INLINE_CONTEXT_HEADER = "Complete exact catalog definitions (no discovery needed):\n"
 MAX_AVAILABLE_FIELD_NAMES = 25
 _CACHE: OrderedDict[tuple, str] = OrderedDict()
@@ -32,19 +32,21 @@ def _field_payload(
     *,
     include_physical: bool,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "name": field.name,
-        "description": field.description,
-        "synonyms": list(field.synonyms),
-        "instructions": field.instructions,
-        "is_time": field.is_time,
-        "data_type": field.data_type,
-    }
+    payload: dict[str, Any] = {"name": field.name}
+    if field.description:
+        payload["description"] = field.description
+    if field.synonyms:
+        payload["synonyms"] = list(field.synonyms)
+    if field.instructions:
+        payload["instructions"] = field.instructions
+    if field.is_time:
+        payload["is_time"] = True
+    if field.data_type:
+        payload["data_type"] = field.data_type
     if include_physical:
-        payload.update(
-            expression=field.expression,
-            physical_data_type=field.physical_data_type,
-        )
+        payload["expression"] = field.expression
+        if field.physical_data_type:
+            payload["physical_data_type"] = field.physical_data_type
     return payload
 
 
@@ -69,22 +71,24 @@ def _dataset_payload(
                 f"Available logical field names: {available_text}."
             )
         fields = (dataset.fields[name] for name in selected_fields)
+    omitted_count = len(dataset.fields) - (
+        len(selected_fields) if selected_fields is not None else len(dataset.fields)
+    )
     payload: dict[str, Any] = {
         "name": dataset.name,
-        "description": dataset.description,
-        "synonyms": list(dataset.synonyms),
-        "instructions": dataset.instructions,
         "primary_key": list(dataset.primary_key),
-        "grain_basis": "declared primary key; aggregation grain must follow the business definition",
         "field_count": len(dataset.fields),
-        "omitted_field_count": len(dataset.fields)
-        - (
-            len(selected_fields) if selected_fields is not None else len(dataset.fields)
-        ),
+        "omitted_field_count": omitted_count,
         "fields": [
             _field_payload(field, include_physical=include_physical) for field in fields
         ],
     }
+    if dataset.description:
+        payload["description"] = dataset.description
+    if dataset.synonyms:
+        payload["synonyms"] = list(dataset.synonyms)
+    if dataset.instructions:
+        payload["instructions"] = dataset.instructions
     if include_physical:
         payload["source"] = dataset.source
     return payload
@@ -95,13 +99,15 @@ def _metric_payload(
     *,
     include_physical: bool,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "name": metric.name,
-        "description": metric.description,
-        "synonyms": list(metric.synonyms),
-        "instructions": metric.instructions,
-        "data_type": metric.data_type,
-    }
+    payload: dict[str, Any] = {"name": metric.name}
+    if metric.description:
+        payload["description"] = metric.description
+    if metric.synonyms:
+        payload["synonyms"] = list(metric.synonyms)
+    if metric.instructions:
+        payload["instructions"] = metric.instructions
+    if metric.data_type:
+        payload["data_type"] = metric.data_type
     if include_physical:
         payload["expression"] = metric.expression
     return payload
@@ -113,21 +119,21 @@ def _relationship_payload(
     *,
     include_physical: bool = False,
 ) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         "name": relationship.name,
         "from_dataset": relationship.from_dataset,
         "to_dataset": relationship.to_dataset,
         "from_columns": list(relationship.from_columns),
         "to_columns": list(relationship.to_columns),
-        "instructions": relationship.instructions,
         "from_key_unique": bool(catalog.datasets[relationship.from_dataset].primary_key)
         and set(catalog.datasets[relationship.from_dataset].primary_key)
         <= set(relationship.from_columns),
         "to_key_unique": bool(catalog.datasets[relationship.to_dataset].primary_key)
         and set(catalog.datasets[relationship.to_dataset].primary_key)
         <= set(relationship.to_columns),
-        "uniqueness_basis": "declared primary keys only; false means unknown, not verified nonunique",
     }
+    if relationship.instructions:
+        payload["instructions"] = relationship.instructions
     if include_physical:
         payload["physical_key_pairs"] = [
             {
@@ -136,7 +142,6 @@ def _relationship_payload(
             }
             for left, right in zip(relationship.from_columns, relationship.to_columns, strict=True)
         ]
-        payload["join_guidance"] = "Use every key pair in an explicit equality ON predicate. Preserve endpoint roles for self joins. Uniqueness is declared, not verified against source values."
     return payload
 
 
@@ -446,18 +451,27 @@ def build_semantic_context(
     return json.loads(serialized)
 
 
-def render_sql_context(catalog, *, source_id, dialect):
+def render_sql_context_with_status(catalog, *, source_id, dialect) -> tuple[str, bool]:
+    """Return rendered SQL semantic context plus whether full definitions fit inline."""
     context = build_semantic_context(
         catalog, source_id=source_id, dialect=dialect, include_physical=True, full=True
     )
     if context["definitions_complete"]:
         return (
-            INLINE_CONTEXT_HEADER
-            + _serialize(context)
+            INLINE_CONTEXT_HEADER + _serialize(context),
+            True,
         )
     return (
         render_semantic_overview(catalog)
         + "\nCatalog content hash: "
         + catalog.content_hash
-        + "\nUse get_semantic_context for candidates, then exact selected definitions."
+        + "\nUse get_semantic_context for candidates, then exact selected definitions.",
+        False,
     )
+
+
+def render_sql_context(catalog, *, source_id, dialect):
+    rendered, _ = render_sql_context_with_status(
+        catalog, source_id=source_id, dialect=dialect
+    )
+    return rendered

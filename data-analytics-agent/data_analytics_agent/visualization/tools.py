@@ -24,22 +24,13 @@ MAX_CHART_BYTES = 4 * 1024 * 1024
 def create_chart_tool(results, runs, *, source_id):
     @tool
     def create_chart(spec: ChartRequest, runtime: ToolRuntime) -> dict:
-        """Validate and save one shared chart; returns chart_id for chat and reports.
+        """Validate and save one shared chart over a saved dataset; returns chart_id.
 
-        Use saved source or Python-derived datasets. Revise by previous_chart_id.
-        Scalar/empty results do not need charts. If grain is wrong, ask SQL to
-        reshape saved data. Never substitute an explicitly requested chart type.
-        Bounds require interval kind and method. Declare nominal coverage only
-        for prediction/confidence intervals, never for scenario/sensitivity ranges.
-        For actual/forecast line charts, set interval_series to the forecast y
-        column and forecast_start to its first future calendar period.
-        Waterfalls require x labels, one y, and waterfall_measure naming a saved
-        column ordered absolute baseline, relative contributions, final total.
-        The saved total must reconcile within 1e-9 absolute source units.
-        Funnels require x stage labels, one y count, and explicit stage_order
-        covering all stages; counts must be nonnegative integers and cannot
-        increase. Both use complete unsampled saved tables, with no sorting,
-        grouping, category limits, or hidden calculations.
+        Revise existing charts via previous_chart_id. Never substitute an explicitly
+        requested chart type; skip charts for scalars. Bounds require interval kind/method
+        (nominal_coverage only for prediction/confidence); for forecast lines set
+        interval_series and forecast_start. Waterfalls require waterfall_measure; funnels
+        require stage_order over complete unsampled tables.
         """
         context = _runtime_context(runtime)
         if committed := runs.storage.committed(context.run_id, runtime.tool_call_id):
@@ -59,7 +50,7 @@ def create_chart_tool(results, runs, *, source_id):
                 )
             version = 1
             if spec.previous_chart_id:
-                previous = runs.storage.load("charts", dict).get(spec.previous_chart_id)
+                previous = runs.storage.get("charts", spec.previous_chart_id, dict)
                 if (
                     not previous
                     or previous["thread_id"] != context.thread_id

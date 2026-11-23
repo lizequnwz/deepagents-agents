@@ -991,9 +991,15 @@ def _saved_report(base_url: str, report_id: str):
     return AgentAPIClient(base_url).get_report(report_id)
 
 
+@st.cache_data(max_entries=32, show_spinner=False)
+def _saved_report_spec(base_url: str, report_id: str):
+    return AgentAPIClient(base_url).get_report_spec(report_id)
+
+
 def clear_artifact_cache() -> None:
     _saved_result.clear()
     _saved_report.clear()
+    _saved_report_spec.clear()
 
 
 _DATASET_KIND_LABELS = {
@@ -1283,13 +1289,90 @@ def _render_result(
             )
 
 
+def _render_native_report_highlights(
+    client: AgentAPIClient,
+    report_id: str,
+) -> None:
+    """Render structured KPI metric cards and callouts natively in Streamlit."""
+    try:
+        spec = _saved_report_spec(client.base_url, report_id)
+    except APIError:
+        return
+    for block in spec.get("blocks") or []:
+        block_type = block.get("type")
+        if block_type == "metrics":
+            metrics = block.get("metrics") or []
+            if not metrics:
+                continue
+            if block.get("title"):
+                st.markdown(f"**{block['title']}**")
+            cols = st.columns(min(len(metrics), 4))
+            for idx, metric in enumerate(metrics):
+                try:
+                    page = _saved_result(
+                        client.base_url,
+                        metric["result_id"],
+                        max(10, int(metric.get("row_index", 0)) + 1),
+                    )
+                    rows = page.get("rows") or []
+                    row_idx = int(metric.get("row_index", 0))
+                    raw = rows[row_idx][metric["column"]] if row_idx < len(rows) else None
+                    if raw is None:
+                        formatted = "—"
+                    else:
+                        fmt = metric.get("number_format") or ",.2f"
+                        try:
+                            formatted = (
+                                f"{metric.get('prefix', '')}"
+                                f"{format(raw, fmt)}"
+                                f"{metric.get('suffix', '')}"
+                            )
+                        except (ValueError, TypeError):
+                            formatted = str(raw)
+                except (APIError, KeyError, IndexError):
+                    formatted = "—"
+                with cols[idx % len(cols)]:
+                    st.metric(
+                        label=metric.get("label") or metric.get("column", "Metric"),
+                        value=formatted,
+                        help=metric.get("context") or None,
+                        border=True,
+                    )
+        elif block_type == "callout":
+            title = block.get("title") or ""
+            body = prose_markdown(f"**{title}**\n\n{block.get('body', '')}" if title else str(block.get("body", "")))
+            variant = block.get("variant")
+            if variant == "warning":
+                st.warning(body, icon=":material/warning:")
+            elif variant == "action":
+                st.success(body, icon=":material/task_alt:")
+            else:
+                st.info(body, icon=":material/lightbulb:")
+        elif block_type == "infographic":
+            items = block.get("items") or []
+            if not items:
+                continue
+            if block.get("title"):
+                st.markdown(f"**{block['title']}**")
+            if block.get("introduction"):
+                st.caption(block["introduction"])
+            cols = st.columns(min(len(items), 3))
+            for idx, item in enumerate(items):
+                with cols[idx % len(cols)]:
+                    with st.container(border=True):
+                        st.markdown(f"**{item.get('label', '')}**")
+                        if item.get("value"):
+                            st.markdown(f"### {item['value']}")
+                        st.caption(item.get("description", ""))
+
+
 def _render_report(
     client: AgentAPIClient,
     reference: dict[str, Any],
     *,
     widget_key: str,
 ) -> None:
-    """Preview and download the exact trusted self-contained report bytes."""
+    """Render native Streamlit report highlights with optional HTML export/preview."""
 
     report_id = str(reference.get("report_id") or "")
     try:
@@ -1310,6 +1393,8 @@ def _render_report(
             icon=":material/security:",
         )
         return
+
+    _render_native_report_highlights(client, report_id)
 
     with st.container(border=True):
         with st.container(
@@ -1343,7 +1428,7 @@ def _render_report(
         preview = st.expander(
             "Report preview",
             icon=":material/preview:",
-            expanded=True,
+            expanded=False,
             key=f"report_preview_{report_id}_{widget_key}",
             on_change="rerun",
         )

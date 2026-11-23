@@ -56,7 +56,7 @@ class TableComponent(ComponentBase):
     result_id: str = Field(min_length=1)
     title: str = Field(default="Supporting data", min_length=1, max_length=160)
     columns: list[ColumnName] = Field(default_factory=list, max_length=40)
-    row_limit: int = Field(default=10, ge=1, le=10)
+    row_limit: int = Field(default=25, ge=1, le=500)
     span: Literal[1, 2, 3] = 3
 
 

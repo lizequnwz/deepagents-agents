@@ -44,7 +44,9 @@ _TOOL_LABELS = {
     "finish_analysis": "Save analysis",
     "create_chart": "Prepare a chart",
     "create_dashboard": "Prepare the dashboard",
+    "update_dashboard_view": "Update dashboard layout",
     "create_report": "Prepare the report",
+    "revise_report_title": "Rename report",
     "publish_findings": "Publish findings",
     "save_investigation": "Save investigation progress",
     "request_clarification": "Request clarification",
@@ -66,7 +68,7 @@ _CLOSED_STATUSES = {
     RunStatus.APPROVAL_REQUIRED,
     RunStatus.CLARIFICATION_REQUIRED,
 }
-_POLL_SECONDS = 0.5
+_FALLBACK_POLL_SECONDS = 2.0
 _HEARTBEAT_SECONDS = 15
 
 
@@ -213,37 +215,57 @@ async def attach_run_events(
     state = public_run_state(initial)
     yield encoder.encode(StateSnapshotEvent(snapshot=state))
     run, last_state, last_output = initial, state, monotonic()
-    while True:
-        if await request.is_disconnected():
-            return
-        try:
-            # Recheck scope/deletion before each batch, including the first one.
-            run = _scoped_run(services, run.thread_id, run.run_id, cursor)
-        except (StoreNotFound, HTTPException):
-            yield encoder.encode(
-                RunErrorEvent(
-                    message="The run attachment is no longer available.",
-                    code="ATTACHMENT_UNAVAILABLE",
+    wake = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    subscribed = hasattr(services.runs, "subscribe")
+    if subscribed:
+        services.runs.subscribe(initial.run_id, loop, wake)
+    try:
+        while True:
+            if await request.is_disconnected():
+                return
+            # Clear before reading state so any mutation during or after read sets wake.
+            wake.clear()
+            try:
+                # Recheck scope/deletion before each batch, including the first one.
+                run = _scoped_run(services, run.thread_id, run.run_id, cursor)
+            except (StoreNotFound, HTTPException):
+                yield encoder.encode(
+                    RunErrorEvent(
+                        message="The run attachment is no longer available.",
+                        code="ATTACHMENT_UNAVAILABLE",
+                    )
                 )
-            )
-            return
-        had_events = bool(run.events)
-        for event in run.events:
-            yield f"id: {run.run_id}:{event.id}\n" + encoder.encode(
-                CustomEvent(name="analytics.activity", value=public_activity(event))
-            )
-            cursor = event.id
-        state = public_run_state(run)
-        if state != last_state or had_events:
-            yield encoder.encode(StateSnapshotEvent(snapshot=state))
-            last_state, last_output = state, monotonic()
-        if run.status in _CLOSED_STATUSES:
-            yield encoder.encode(_terminal(run))
-            return
-        if monotonic() - last_output >= _HEARTBEAT_SECONDS:
-            yield ": keep-alive\n\n"
-            last_output = monotonic()
-        await asyncio.sleep(_POLL_SECONDS)
+                return
+            had_events = bool(run.events)
+            for event in run.events:
+                yield f"id: {run.run_id}:{event.id}\n" + encoder.encode(
+                    CustomEvent(name="analytics.activity", value=public_activity(event))
+                )
+                cursor = event.id
+            state = public_run_state(run)
+            if state != last_state or had_events:
+                yield encoder.encode(StateSnapshotEvent(snapshot=state))
+                last_state, last_output = state, monotonic()
+            if run.status in _CLOSED_STATUSES:
+                yield encoder.encode(_terminal(run))
+                return
+            remaining_heartbeat = _HEARTBEAT_SECONDS - (monotonic() - last_output)
+            if remaining_heartbeat <= 0:
+                yield ": keep-alive\n\n"
+                last_output = monotonic()
+                continue
+            wait_seconds = min(_FALLBACK_POLL_SECONDS, remaining_heartbeat)
+            if subscribed:
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=wait_seconds)
+                except TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(wait_seconds)
+    finally:
+        if subscribed:
+            services.runs.unsubscribe(initial.run_id, loop, wake)
 
 
 def ui_events_router(services) -> APIRouter:

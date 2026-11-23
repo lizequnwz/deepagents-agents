@@ -31,7 +31,6 @@ From the repository root:
 
 ```bash
 node tests/ui/run.mjs
-node tests/ui/a2ui-preview.mjs
 node tests/ui/deployment.mjs
 ```
 
@@ -56,12 +55,6 @@ exact saved values through pointer and keyboard inspection.
 Active runs use the scoped AG-UI event attachment. Browser reconnect observes saved
 state and cannot start another execution. Typed chart selections and multi-value
 filters retain exact saved scalar identities.
-
-On a saved dashboard, select **Preview layout** and enter an instruction such as
-“Put the charts first and make the first chart full width.” The model receives
-component metadata and selects the order and widths. The workspace renders the
-A2UI 1.0 surface with the values from the displayed revision. Select **Back to
-dashboard** to return to the saved layout. The preview is temporary.
 
 Dashboard types come from the Python response schema:
 
