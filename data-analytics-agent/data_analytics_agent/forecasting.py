@@ -103,6 +103,19 @@ def _finite(frame, columns, purpose):
             )
 
 
+def _resolve_frequency(frequency: str, anchor: pd.Timestamp):
+    if frequency == "weekly":
+        return pd.offsets.Week(weekday=anchor.weekday())
+    base = FREQUENCIES[frequency]
+    if frequency == "monthly" and anchor.is_month_end and anchor.day != 1:
+        return "ME"
+    if frequency == "quarterly" and anchor.is_quarter_end and anchor.day != 1:
+        return "QE"
+    if frequency == "yearly" and anchor.is_year_end and not anchor.is_year_start:
+        return "YE"
+    return base
+
+
 def _regular(frame, column, start, end, frequency, purpose):
     expected = pd.date_range(start, end, freq=frequency)
     if len(expected) == 0 or list(frame[column]) != list(expected):
@@ -172,11 +185,7 @@ def evaluate_forecast(request, *, results, thread_id, source_id):
         )
     ]
     future = frame[frame[time] > pd.Timestamp(request.forecast_origin)]
-    freq = (
-        pd.offsets.Week(weekday=request.training_start.weekday())
-        if request.frequency == "weekly"
-        else FREQUENCIES[request.frequency]
-    )
+    freq = _resolve_frequency(request.frequency, pd.Timestamp(request.training_start))
     _regular(
         train,
         time,

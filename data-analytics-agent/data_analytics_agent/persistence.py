@@ -65,7 +65,11 @@ class LocalStorage:
             )
 
     def _open_connection(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database, timeout=30)
+        connection = sqlite3.connect(
+            self.database,
+            timeout=30,
+            check_same_thread=False,
+        )
         connection.execute("PRAGMA busy_timeout=30000")
         connection.execute("PRAGMA synchronous=NORMAL")
         return connection
@@ -98,23 +102,34 @@ class LocalStorage:
 
     @contextmanager
     def connect(self):
-        if getattr(self._local, "in_use", False):
-            # Nested connection on the same thread gets a dedicated connection so
-            # explicit transactions (e.g. BEGIN IMMEDIATE) never collide.
-            temp = self._open_connection()
-            try:
-                with temp:
-                    yield temp
-            finally:
-                temp.close()
-            return
+        depth = getattr(self._local, "tx_depth", 0)
         connection = self._thread_connection()
-        self._local.in_use = True
+        if depth > 0:
+            self._local.tx_depth = depth + 1
+            try:
+                if connection.in_transaction:
+                    sp = f"sp_{depth}"
+                    connection.execute(f"SAVEPOINT {sp}")
+                    try:
+                        yield connection
+                    except BaseException:
+                        connection.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                        connection.execute(f"RELEASE SAVEPOINT {sp}")
+                        raise
+                    else:
+                        connection.execute(f"RELEASE SAVEPOINT {sp}")
+                else:
+                    with connection:
+                        yield connection
+            finally:
+                 self._local.tx_depth = depth
+            return
+        self._local.tx_depth = 1
         try:
             with connection:
                 yield connection
         finally:
-            self._local.in_use = False
+            self._local.tx_depth = 0
 
     def load(self, kind: str, model: Any) -> dict[str, Any]:
         adapter = _adapter(model)

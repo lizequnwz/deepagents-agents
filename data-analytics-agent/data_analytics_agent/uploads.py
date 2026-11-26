@@ -28,20 +28,24 @@ UploadType = Literal[
     "text",
     "integer",
     "number",
+    "decimal",
     "boolean",
     "date_iso",
     "date_dmy",
     "date_mdy",
+    "timestamp_iso",
 ]
 TYPE_LABELS = {
     "original": "Keep stored type",
     "text": "Text / identifier",
     "integer": "Whole number",
     "number": "Number (approximate)",
+    "decimal": "Exact decimal",
     "boolean": "True / false",
     "date_iso": "Date: YYYY-MM-DD",
     "date_dmy": "Date: DD/MM/YYYY",
     "date_mdy": "Date: MM/DD/YYYY",
+    "timestamp_iso": "Timestamp (ISO-8601)",
 }
 MAX_UPLOAD_COLUMNS = 200
 
@@ -223,22 +227,31 @@ def _validate_schema(schema):
         )
     for field in schema:
         dtype = field.type
-        if not any(
-            test(dtype)
-            for test in (
-                pa.types.is_string,
-                pa.types.is_large_string,
-                pa.types.is_integer,
-                pa.types.is_floating,
-                pa.types.is_decimal,
-                pa.types.is_boolean,
-                pa.types.is_date,
-                pa.types.is_timestamp,
-                pa.types.is_null,
+        if pa.types.is_dictionary(dtype):
+            dtype = dtype.value_type
+        is_string_view = getattr(pa.types, "is_string_view", lambda _t: False)(dtype) or getattr(
+            pa.types, "is_large_string_view", lambda _t: False
+        )(dtype)
+        if not (
+            is_string_view
+            or any(
+                test(dtype)
+                for test in (
+                    pa.types.is_string,
+                    pa.types.is_large_string,
+                    pa.types.is_integer,
+                    pa.types.is_floating,
+                    pa.types.is_decimal,
+                    pa.types.is_boolean,
+                    pa.types.is_date,
+                    pa.types.is_time,
+                    pa.types.is_timestamp,
+                    pa.types.is_null,
+                )
             )
         ):
             raise ValueError(
-                f"Column {field.name!r} has unsupported tabular type {dtype}. Use scalar text, numeric, boolean or date/time columns."
+                f"Column {field.name!r} has unsupported tabular type {field.type}. Use scalar text, numeric, boolean or date/time columns."
             )
 
 
@@ -484,6 +497,46 @@ def stage_upload(
 def _convert(column, kind):
     if kind == "original":
         return column
+    if kind == "decimal":
+        from decimal import Decimal, InvalidOperation
+
+        text_vals = pc.cast(column, pa.string()).to_pylist()
+        parsed_decimals = []
+        max_scale = 0
+        max_digits = 1
+        for raw in text_vals:
+            if raw is None:
+                parsed_decimals.append(None)
+                continue
+            cleaned = raw.strip()
+            try:
+                dec = Decimal(cleaned)
+            except InvalidOperation as exc:
+                raise ValueError(f"Invalid decimal value {raw!r}.") from exc
+            if not dec.is_finite():
+                raise ValueError("Non-finite decimals must be corrected or kept as text.")
+            sign, digits, exp = dec.as_tuple()
+            scale = max(0, -int(exp))
+            int_digits = max(1, len(digits) - scale) if len(digits) > scale else 1
+            max_scale = max(max_scale, scale)
+            max_digits = max(max_digits, int_digits)
+            parsed_decimals.append(dec)
+        precision = min(38, max(1, max_digits + max_scale))
+        if max_digits + max_scale > 38:
+            raise ValueError("Decimal precision exceeds 38 digits; retain as text.")
+        return pa.array(parsed_decimals, type=pa.decimal128(precision, max_scale))
+    if kind == "timestamp_iso":
+        from datetime import datetime
+
+        text_vals = pc.cast(column, pa.string()).to_pylist()
+        parsed_ts = []
+        for raw in text_vals:
+            if raw is None:
+                parsed_ts.append(None)
+                continue
+            ts = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            parsed_ts.append(ts.replace(tzinfo=None) if ts.tzinfo else ts)
+        return pa.array(parsed_ts, type=pa.timestamp("us"))
     types = {
         "text": pa.string(),
         "integer": pa.int64(),

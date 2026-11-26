@@ -41,8 +41,10 @@ def check_diagnostics(expected, actual):
     import math
 
     if isinstance(expected, (int, float)) and not isinstance(expected, bool):
-        if not isinstance(actual, (int, float)) or not math.isclose(
-            expected, actual, rel_tol=1e-7, abs_tol=1e-10
+        if (
+            isinstance(actual, bool)
+            or not isinstance(actual, (int, float))
+            or not math.isclose(expected, actual, rel_tol=1e-7, abs_tol=1e-10)
         ):
             raise AssertionError(
                 f"Diagnostic differs: expected {expected!r}, got {actual!r}"
@@ -63,7 +65,7 @@ def check_diagnostics(expected, actual):
         )
 
 
-def run_step(root, index):
+def run_step(root, index, *, verify: bool = True):
     """Fresh process and inputs for every step; persist its portable replay outputs."""
     root = Path(root).resolve()
     manifest = json.loads((root / "manifest.json").read_text())
@@ -128,37 +130,49 @@ def run_step(root, index):
         # Checks deliberately compare typed data independently of file encodings.
         # Randomized code without fixed seeds may legitimately fail these checks.
         for alias, result_id in step["output_datasets"].items():
+            if alias not in payload["output_datasets"]:
+                if verify:
+                    raise AssertionError(f"{alias}: missing expected output dataset.")
+                continue
             generated = Path(payload["output_datasets"][alias])
-            expected = root / manifest["datasets"][result_id]["path"]
-            actual_table, expected_table = (
-                pq.read_table(generated),
-                pq.read_table(expected),
-            )
-            if (
-                actual_table.schema.remove_metadata()
-                != expected_table.schema.remove_metadata()
-            ):
-                raise AssertionError(
-                    f"{alias}: replay schema differs from the stored result."
+            if verify:
+                expected = root / manifest["datasets"][result_id]["path"]
+                actual_table, expected_table = (
+                    pq.read_table(generated),
+                    pq.read_table(expected),
                 )
-            pd.testing.assert_frame_equal(
-                actual_table.to_pandas(),
-                expected_table.to_pandas(),
-                check_exact=False,
-                rtol=1e-7,
-                atol=1e-10,
-            )
+                if (
+                    actual_table.schema.remove_metadata()
+                    != expected_table.schema.remove_metadata()
+                ):
+                    raise AssertionError(
+                        f"{alias}: replay schema differs from the stored result."
+                    )
+                pd.testing.assert_frame_equal(
+                    actual_table.to_pandas(),
+                    expected_table.to_pandas(),
+                    check_exact=False,
+                    rtol=1e-7,
+                    atol=1e-10,
+                )
             (replay / f"{result_id}.parquet").write_bytes(generated.read_bytes())
-        stored_diagnostics = {
-            o["name"]: o for o in step["outputs"] if o["kind"] in ("scalar", "table")
-        }
-        replayed_diagnostics = {
-            o["name"]: o for o in payload["outputs"] if o["kind"] in ("scalar", "table")
-        }
-        for name, expected in stored_diagnostics.items():
-            actual = replayed_diagnostics[name]
-            key = "value" if expected["kind"] == "scalar" else "rows"
-            check_diagnostics(expected[key], actual[key])
+        if verify:
+            stored_diagnostics = {
+                o["name"]: o
+                for o in step["outputs"]
+                if o["kind"] in ("scalar", "table")
+            }
+            replayed_diagnostics = {
+                o["name"]: o
+                for o in payload["outputs"]
+                if o["kind"] in ("scalar", "table")
+            }
+            for name, expected in stored_diagnostics.items():
+                if name not in replayed_diagnostics:
+                    raise AssertionError(f"Diagnostic {name!r} missing from replay.")
+                actual = replayed_diagnostics[name]
+                key = "value" if expected["kind"] == "scalar" else "rows"
+                check_diagnostics(expected[key], actual[key])
         # Save compact diagnostics and figures, keeping images out of terminal text.
         import base64
 
@@ -191,13 +205,18 @@ def evaluate_forecasts(root):
         frame = pd.read_parquet(replayed if replayed.exists() else root / manifest["datasets"][key]["path"])
         times = pd.to_datetime(frame[evaluation["time_column"]])
         test = frame[times.between(evaluation["holdout_start"], evaluation["holdout_end"])]
+        actual_vals = pd.to_numeric(test[evaluation["actual_column"]], errors="raise").astype(float)
         scores = []
         for column, method in [(evaluation["candidate_column"], evaluation["candidate_method"]), (evaluation["baseline_column"], evaluation["baseline_method"])]:
-            error = test[column] - test[evaluation["actual_column"]]
-            row = {"method": method, "sample_size": len(test), "mae": float(np.abs(error).mean()), "rmse": float(np.sqrt(np.square(error).mean())), "measured_interval_coverage": None, "nominal_coverage": None}
+            pred_vals = pd.to_numeric(test[column], errors="raise").astype(float)
+            error = pred_vals - actual_vals
+            row = {"method": method, "sample_size": len(test), "mae": float(np.abs(error).mean()), "rmse": float(np.sqrt(np.square(error).mean())), "measured_interval_coverage": np.nan, "nominal_coverage": np.nan}
             if column == evaluation["candidate_column"] and evaluation["interval"]:
-                row["measured_interval_coverage"] = float(test[evaluation["actual_column"]].between(test[evaluation["lower_bound"]], test[evaluation["upper_bound"]]).mean())
-                row["nominal_coverage"] = evaluation["interval"]["nominal_coverage"]
+                lower = pd.to_numeric(test[evaluation["lower_bound"]], errors="raise").astype(float)
+                upper = pd.to_numeric(test[evaluation["upper_bound"]], errors="raise").astype(float)
+                row["measured_interval_coverage"] = float(actual_vals.between(lower, upper).mean())
+                nom = evaluation["interval"]["nominal_coverage"]
+                row["nominal_coverage"] = float(nom) if nom is not None else np.nan
             scores.append(row)
         computed = pd.DataFrame(scores)
         stored = pd.read_parquet(root / manifest["datasets"][evaluation["scores_result_id"]]["path"])

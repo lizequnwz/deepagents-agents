@@ -62,9 +62,11 @@ def validate_readonly_sql(query: str, *, dialect: str) -> exp.Query:
         raise SQLValidationError("Exactly one SQL statement is required.")
 
     statement = statements[0]
-    if not isinstance(statement, (exp.Select, exp.SetOperation)):
+    while isinstance(statement, exp.Subquery) and statement.this is not None:
+        statement = statement.this
+    if not isinstance(statement, (exp.Select, exp.SetOperation, exp.Values)):
         raise SQLValidationError(
-            "Only read-only SELECT, CTE, and set-operation queries are allowed."
+            "Only read-only SELECT, CTE, VALUES, and set-operation queries are allowed."
         )
     for node in statement.walk():
         if node.__class__.__name__ in FORBIDDEN_NODE_NAMES:

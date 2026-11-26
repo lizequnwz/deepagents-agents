@@ -63,6 +63,8 @@ ban-relative-imports = "all"
 
 [tool.pytest.ini_options]
 addopts = "-q"
+testpaths = ["tests"]
+norecursedirs = ["frontend", ".*", "build", "dist", "*.egg-info"]
 asyncio_mode = "auto"
 markers = [
     "live: requires OPENAI_API_KEY and at least one ready data source",

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+import re
 from typing import Any
 
 
@@ -64,7 +66,11 @@ _STATE_CODES = {
     "west virginia": "WV",
     "wisconsin": "WI",
     "wyoming": "WY",
+    "puerto rico": "PR",
+    "virgin islands": "VI",
+    "guam": "GU",
 }
+_VALID_STATE_ABBREVS = frozenset(_STATE_CODES.values())
 
 
 def normalize_us_state(value: Any) -> str:
@@ -72,8 +78,15 @@ def normalize_us_state(value: Any) -> str:
 
     normalized = str(value or "").strip()
     if len(normalized) == 2:
-        return normalized.upper()
+        upper = normalized.upper()
+        return upper if upper in _VALID_STATE_ABBREVS else upper
     return _STATE_CODES.get(normalized.casefold(), normalized.upper())
+
+
+@lru_cache(maxsize=1)
+def get_us_location_resolver() -> USLocationResolver:
+    """Return a process-wide cached USLocationResolver."""
+    return USLocationResolver()
 
 
 class USLocationResolver:
@@ -104,7 +117,10 @@ class USLocationResolver:
         normalized = str(postal_code or "").strip()
         if not normalized:
             return None
-        row = self._client().query_postal_code(normalized)
+        base = normalized.split("-", 1)[0].strip()
+        if re.fullmatch(r"\d{3,5}", base):
+            base = base.zfill(5)
+        row = self._client().query_postal_code(base)
         return self._point(row)
 
     def resolve_city_state(

@@ -247,7 +247,7 @@ class DashboardService:
             if isinstance(component, MetricComponent):
                 metric = component.metric
                 result = evidence.result(metric.result_id)
-                if result.row_count == 0:
+                if result.row_count <= metric.row_index:
                     components.append(
                         ResolvedComponent(
                             **common,
@@ -256,20 +256,29 @@ class DashboardService:
                             formatted_value="—",
                             result_id=result.result_id,
                             analysis_result_id=result.result_id,
-                            row_count=0,
+                            row_count=result.row_count,
                             warnings=["No rows match the applied filters."],
                         )
                     )
                     continue
                 value = result.read_rows(1, metric.row_index)[0][metric.column]
+                if value is None:
+                    formatted_val = "—"
+                else:
+                    try:
+                        formatted_val = (
+                            metric.prefix
+                            + format(value, metric.number_format)
+                            + metric.suffix
+                        )
+                    except (TypeError, ValueError):
+                        formatted_val = f"{metric.prefix}{value}{metric.suffix}"
                 components.append(
                     ResolvedComponent(
                         **common,
                         title=metric.label,
                         value=value,
-                        formatted_value=metric.prefix
-                        + format(value, metric.number_format)
-                        + metric.suffix,
+                        formatted_value=formatted_val,
                         result_id=result.result_id,
                         analysis_result_id=result.result_id,
                         body=metric.context,

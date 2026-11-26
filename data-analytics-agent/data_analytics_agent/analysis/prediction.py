@@ -126,7 +126,18 @@ def evaluate_prediction(
     x = frame.iloc[available][features].copy()
     numeric = [column for column in features if is_numeric(x.iloc[train][column])]
     categorical = [column for column in features if column not in numeric]
-    if any(pd.api.types.is_datetime64_any_dtype(x[column]) for column in categorical):
+    if any(
+        pd.api.types.is_datetime64_any_dtype(x[column])
+        or (
+            x[column].dtype == object
+            and len(x[column].dropna()) > 0
+            and all(
+                hasattr(v, "year") and hasattr(v, "month") and hasattr(v, "day")
+                for v in x[column].dropna().head(100)
+            )
+        )
+        for column in categorical
+    ):
         raise ValueError(
             "Convert date features to declared prediction-time features first"
         )

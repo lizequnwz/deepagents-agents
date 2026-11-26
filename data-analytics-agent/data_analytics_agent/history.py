@@ -65,18 +65,20 @@ async def delete_history(services, thread_ids: set[str]) -> dict:
                     if path.is_relative_to(storage.artifacts.resolve()):
                         paths.add(path)
 
+        placeholders = ", ".join("?" for _ in thread_ids)
+        params = list(thread_ids)
         with storage.connect() as connection:
             for kind, key, payload in connection.execute(
-                "SELECT kind,id,payload FROM metadata"
+                f"SELECT kind,id,payload FROM metadata "
+                f"WHERE json_extract(payload, '$.thread_id') IN ({placeholders}) "
+                f"OR (kind = 'investigations' AND id IN ({placeholders}))",
+                [*params, *params],
             ):
                 value = json.loads(payload)
-                if value.get("thread_id") in thread_ids or (
-                    kind == "investigations" and key in thread_ids
-                ):
-                    records.append((kind, key))
-                    collect_paths(kind, value)
-                    if kind == "runs":
-                        run_ids.add(key)
+                records.append((kind, key))
+                collect_paths(kind, value)
+                if kind == "runs":
+                    run_ids.add(key)
         # Use the maintained saver API; checkpoint identities are run IDs.
         if services.checkpointer:
             for key in run_ids:
@@ -84,8 +86,6 @@ async def delete_history(services, thread_ids: set[str]) -> dict:
         # Dashboard candidates nest scope in their revision; remove the complete
         # aggregate before the generic scoped-record deletion below.
         services.dashboards.forget_conversations(thread_ids)
-        for path in paths:
-            path.unlink(missing_ok=True)
         with storage.connect() as connection:
             connection.executemany(
                 "DELETE FROM metadata WHERE kind=? AND id=?", records
@@ -104,6 +104,8 @@ async def delete_history(services, thread_ids: set[str]) -> dict:
             services.reports,
         ):
             store.forget_conversations(thread_ids)
+        for path in paths:
+            path.unlink(missing_ok=True)
         return {"deleted_conversations": len(thread_ids)}
     finally:
         services.deleting_conversations.difference_update(thread_ids)

@@ -251,11 +251,12 @@ class ConversationStore:
     def create(self, source_id: str) -> str:
         thread_id = str(uuid4())
         with self._lock:
-            self._items[thread_id] = _Conversation(
+            conv = _Conversation(
                 thread_id=thread_id,
                 source_id=source_id,
             )
-        self.storage.put("conversations", thread_id, self._items[thread_id])
+            self._items[thread_id] = conv
+            self.storage.put("conversations", thread_id, conv)
         return thread_id
 
     def exists(self, thread_id: str) -> bool:
@@ -351,7 +352,9 @@ class ConversationStore:
                 self._persist_conversation(thread_id, item)
 
     def list(self):
-        return [self.get(key) for key in reversed(list(self._items))]
+        with self._lock:
+            keys = list(reversed(list(self._items)))
+        return [self.get(key) for key in keys if self.exists(key)]
 
     def save_investigation(self, thread_id: str, record: dict):
         self.storage.put("investigations", thread_id, record, dict)
@@ -1202,7 +1205,7 @@ class RunStore:
             raise PendingCorrections(
                 "Accepted corrections must be applied before publication."
             )
-        if item.findings is not None:
+        if item.status == RunStatus.COMPLETED:
             return
         if item.analysis_budget_exhausted:
             answer = answer.model_copy(
@@ -1219,7 +1222,8 @@ class RunStore:
                 }
             )
         item.findings = answer.model_copy()
-        item.findings_at = self._clock()
+        if item.findings_at is None:
+            item.findings_at = self._clock()
         item.phase = "findings_ready"
 
     @persist_run
@@ -1227,7 +1231,8 @@ class RunStore:
         self._get_mutable(run_id).report_spec = spec
 
     def report_spec(self, run_id: str):
-        return self._get_mutable(run_id).report_spec
+        with self._lock:
+            return self._get_mutable(run_id).report_spec
 
     @persist_run
     def add_chart(self, run_id: str, spec: dict):
@@ -1236,7 +1241,8 @@ class RunStore:
             item.chart_specs.append(spec)
 
     def charts(self, run_id: str):
-        return self._get_mutable(run_id).chart_specs
+        with self._lock:
+            return list(self._get_mutable(run_id).chart_specs)
 
     @persist_run
     def pause(self, run_id: str):
@@ -1364,10 +1370,12 @@ class RunStore:
         item.report_completed_at = self._clock()
 
     def report_reference(self, run_id: str):
-        return self._get_mutable(run_id).report_reference
+        with self._lock:
+            return self._get_mutable(run_id).report_reference
 
     def workers_active(self, run_id):
-        return getattr(self, "_workers", {}).get(run_id, 0)
+        with self._lock:
+            return getattr(self, "_workers", {}).get(run_id, 0)
 
     @__import__("contextlib").contextmanager
     def source_worker(self, run_id):

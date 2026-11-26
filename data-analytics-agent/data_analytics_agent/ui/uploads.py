@@ -300,10 +300,11 @@ def render_workbook_selection(client):
         st.error(str(exc))
         valid = False
     with st.form(f"excel_table_selection_{key}"):
-        with st.expander("If your table contains formulas"):
+        with st.expander("Formula handling", expanded=False):
             cached = st.checkbox(
                 "Use values saved by Excel for formula cells",
-                help="The app does not recalculate formulas. Saved values may be out of date. Recalculate and save the workbook in Excel first if needed.",
+                value=True,
+                help="The app does not recalculate formulas. Saved cached values are used directly; recalculate and save in Excel first if needed.",
             )
         submitted = st.form_submit_button(
             "Continue to data review", type="primary", disabled=not valid

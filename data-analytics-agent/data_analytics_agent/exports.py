@@ -432,7 +432,7 @@ def build_notebook(manifest, readme, executions, datasets):
                 ).decode("ascii")
             outputs.append(nbf.v4.new_output("display_data", data=data, metadata={}))
         cell = nbf.v4.new_code_cell(
-            f'payload = run_step(ROOT, {index})\nfrom IPython.display import display, Image\nfor output in payload["outputs"]:\n    if output.get("image_path"):\n        display(Image(filename=str(ROOT / output["image_path"])))\n    elif output["kind"] == "table":\n        display(output["name"], output["rows"][:10])\n    else:\n        display(output["name"], output.get("text") or output.get("value"))',
+            f'payload = run_step(ROOT, {index}, verify=False)\nfrom IPython.display import display, Image\nfor output in payload["outputs"]:\n    if output.get("image_path"):\n        display(Image(filename=str(ROOT / output["image_path"])))\n    elif output["kind"] == "table":\n        display(output["name"], output["rows"][:10])\n    else:\n        display(output["name"], output.get("text") or output.get("value"))',
             outputs=outputs,
         )
         cells.append(cell)

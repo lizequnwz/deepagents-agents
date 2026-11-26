@@ -310,7 +310,7 @@ def _report_spec(spec, results, thread_id, source_id, applied, input_result_ids)
             result = results.get(
                 component.metric.result_id, thread_id, source_id=source_id
             )
-            if result.row_count:
+            if result.row_count > component.metric.row_index:
                 metrics.append(component.metric.model_dump(mode="json"))
             else:
                 blocks.append(

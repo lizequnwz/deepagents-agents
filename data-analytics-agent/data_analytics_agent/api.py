@@ -1077,7 +1077,11 @@ def create_app(services: Services | None = None) -> FastAPI:
             raise HTTPException(
                 409, "This clarification has changed. Reload before answering."
             )
-        container.runs.accept_correction(run_id, request.message)
+        correction = container.runs.accept_correction(run_id, request.message)
+        if correction is not None:
+            container.runs.mark_corrections_applied(
+                run_id, [correction.message_id], "coordinator"
+            )
         container.runs.resume(run_id)
         background_tasks.add_task(
             container.manager().resume,

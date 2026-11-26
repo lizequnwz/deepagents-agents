@@ -35,13 +35,45 @@ def _scalar(scope):
     )
 
 
+def _conjuncts(predicate):
+    if predicate is None:
+        return []
+    while isinstance(predicate, exp.Paren):
+        predicate = predicate.this
+    if isinstance(predicate, exp.And):
+        items = []
+        for child in predicate.flatten():
+            items.extend(_conjuncts(child))
+        return items
+    return [predicate]
+
+
 def validate_semantic_sql(query, catalog, *, metric_names=(), relationship_names=None):
     statement = validate_readonly_sql(query, dialect=catalog.dialect)
-    if any(
-        isinstance(s, exp.Star) or (isinstance(s, exp.Column) and s.is_star)
-        for select in statement.find_all(exp.Select)
-        for s in select.selects
-    ):
+    cte_names = {
+        cte.alias_or_name.casefold()
+        for cte in statement.find_all(exp.CTE)
+        if cte.alias_or_name
+    }
+    for select in statement.find_all(exp.Select):
+        has_star = any(
+            isinstance(s, exp.Star) or (isinstance(s, exp.Column) and s.is_star)
+            for s in select.selects
+        )
+        if not has_star:
+            continue
+        if select.find_ancestor(exp.Exists) is not None:
+            continue
+        direct_tables = [
+            t
+            for t in select.find_all(exp.Table)
+            if t.find_ancestor(exp.Select) is select
+        ]
+        if direct_tables and all(
+            not t.db and not t.catalog and t.name.casefold() in cte_names
+            for t in direct_tables
+        ):
+            continue
         raise SQLValidationError("Select explicit declared fields instead of SELECT *.")
     metrics = list(dict.fromkeys(metric_names))
     unknown = set(metrics) - set(catalog.metrics)
@@ -184,6 +216,19 @@ def validate_semantic_sql(query, catalog, *, metric_names=(), relationship_names
                 copy = paren.this
             else:
                 paren.replace(paren.this)
+        for comm in reversed(list(copy.find_all(exp.Mul, exp.Add))):
+            left_sql = comm.this.sql(dialect=catalog.dialect)
+            right_sql = comm.expression.sql(dialect=catalog.dialect)
+            if right_sql < left_sql:
+                comm.set("this", comm.expression.copy())
+                comm.set("expression", parse_expression(left_sql, catalog.dialect))
+        for in_expr in list(copy.find_all(exp.In)):
+            exprs = in_expr.expressions
+            if exprs and all(isinstance(e, exp.Literal) for e in exprs):
+                in_expr.set(
+                    "expressions",
+                    sorted(exprs, key=lambda e: e.sql(dialect=catalog.dialect)),
+                )
         return copy
 
     def match_pairs(pairs):
@@ -312,9 +357,7 @@ def validate_semantic_sql(query, catalog, *, metric_names=(), relationship_names
                         if a:
                             pairs.setdefault((left_alias, right), set()).add((a, b))
             if predicate is not None:
-                for condition in (
-                    predicate.flatten() if isinstance(predicate, exp.And) else [predicate]
-                ):
+                for condition in _conjuncts(predicate):
                     if not isinstance(condition, exp.EQ):
                         continue
                     left, other = condition.this, condition.expression
@@ -403,6 +446,10 @@ def validate_semantic_sql(query, catalog, *, metric_names=(), relationship_names
         for aggregate in select.find_all(exp.Sum, exp.Avg, exp.Count):
             if aggregate.find_ancestor(exp.Select) is not select:
                 continue
+            if aggregate.find_ancestor(exp.Window) is not None:
+                continue
+            if isinstance(aggregate.this, exp.Distinct):
+                continue
             if isinstance(aggregate, exp.Count):
                 # A direct entity-key count retains the source entity's grain.
                 # DISTINCT removes join replication. COUNT(*)/COUNT(1) explicitly
@@ -453,9 +500,7 @@ def validate_semantic_sql(query, catalog, *, metric_names=(), relationship_names
             where = select.args.get("where")
             predicate = where.this if where else None
             pairs, covered = {}, set()
-            for condition in (
-                predicate.flatten() if isinstance(predicate, exp.And) else [predicate]
-            ):
+            for condition in _conjuncts(predicate):
                 if not isinstance(condition, exp.EQ):
                     continue
                 a, b = condition.this, condition.expression

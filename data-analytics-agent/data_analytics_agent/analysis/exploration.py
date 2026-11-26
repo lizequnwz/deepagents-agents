@@ -7,6 +7,7 @@ Save returned tables as output_datasets; select compact previews separately.
 """
 
 from collections.abc import Sequence
+from datetime import date, datetime
 
 import numpy as np
 import pandas as pd
@@ -16,6 +17,16 @@ from data_analytics_agent.analysis._frames import (
     numeric_values,
     require_columns,
 )
+
+
+def _is_date_object_series(series: pd.Series) -> bool:
+    if pd.api.types.is_datetime64_any_dtype(series) or series.dtype != object:
+        return False
+    non_null = series.dropna()
+    return len(non_null) > 0 and all(
+        isinstance(v, (date, datetime)) and not isinstance(v, bool)
+        for v in non_null.head(100)
+    )
 
 
 def explore_dataset(
@@ -48,16 +59,19 @@ def explore_dataset(
         raise ValueError("top_categories must be a positive integer.")
     if frequency and not date_column:
         raise ValueError("A frequency requires an explicit date_column.")
+    data = frame[selected].copy()
+    for name in selected:
+        if _is_date_object_series(data[name]):
+            data[name] = pd.to_datetime(data[name], errors="coerce")
     if date_column:
         require_columns(frame, [date_column])
         if date_column not in selected:
             raise ValueError("date_column must be among the selected columns.")
-        if not pd.api.types.is_datetime64_any_dtype(frame[date_column]):
+        if not pd.api.types.is_datetime64_any_dtype(data[date_column]):
             raise ValueError(
                 "date_column must be explicitly parsed to a datetime dtype first."
             )
 
-    data = frame[selected]
     row_count = len(data)
     profile_rows, numeric_rows, category_rows, remainder_rows = [], [], [], []
     numeric: dict[str, pd.Series] = {}

@@ -797,13 +797,16 @@ def _us_location_resolver() -> USLocationResolver:
 
 
 def render_page_header(
-    source: dict[str, Any] | None = None, *, subtitle: str | None = None
+    source: dict[str, Any] | None = None,
+    *,
+    title: str | None = None,
+    subtitle: str | None = None,
 ) -> None:
     st.caption(":material/query_stats: CONVERSATIONAL ANALYTICS")
     source_name = source["name"] if source else "your data"
     source_anchor = f"ask-questions-about-{source['source_id']}" if source else False
     st.title(
-        f"Ask questions about {source_name}",
+        title or f"Ask questions about {source_name}",
         anchor=source_anchor,
     )
     st.caption(
@@ -823,24 +826,11 @@ def render_sidebar(
     source: dict[str, Any] | None,
     diagnostics: dict[str, Any],
 ) -> tuple[bool, Any]:
-    """Render app-level metadata and return whether New conversation was used."""
+    """Render app-level navigation and active source context."""
 
     with st.sidebar:
         st.title("Data Analytics Agent")
-        st.caption(
-            "Approval-configurable SQL and analytical Python, automatic "
-            "constrained charts, semantic grounding, and durable local "
-            "conversation state."
-        )
-        if source is not None:
-            st.caption("Data source")
-            st.text(source["name"])
-            st.caption(source["description"])
-            st.badge(
-                f"{source['backend_type']} · {source['dialect']}",
-                icon=":material/storage:",
-                color="blue",
-            )
+        st.caption("Grounded SQL, Python analysis, and interactive dashboards.")
 
         new_conversation = st.button(
             "New conversation",
@@ -849,37 +839,27 @@ def render_sidebar(
             width="stretch",
         )
 
+        if source is not None:
+            with st.container(border=True):
+                st.caption("Active data source")
+                st.markdown(f"**{source['name']}**")
+                st.badge(
+                    f"{source['backend_type']} · {source['dialect']}",
+                    icon=":material/storage:",
+                    color="blue",
+                )
+                if source.get("description"):
+                    st.caption(source["description"])
+
         if health_error:
             st.error(health_error, icon=":material/cloud_off:")
-        elif health and health["status"] == "ok":
-            st.badge(
-                f"API ready · {health['model']}",
-                icon=":material/check_circle:",
-                color="green",
-            )
-            st.caption(
-                "SQL execution · "
-                + (
-                    "review required"
-                    if health.get("sql_approval_required")
-                    else "automatic"
-                )
-            )
-            st.caption(
-                "Python analysis · "
-                + (
-                    "review required"
-                    if health.get("python_approval_required")
-                    else "automatic"
-                )
-            )
-        elif health:
+        elif health and health["status"] != "ok":
             st.warning("API setup incomplete", icon=":material/warning:")
             for error in health.get("errors", []):
                 st.caption(error)
 
         unavailable = [
-            source for source in data_sources["sources"] if not source["ready"]
+            src for src in data_sources["sources"] if not src["ready"]
         ]
         if unavailable:
             with st.expander(
@@ -903,7 +883,7 @@ def render_sidebar(
 
         if thread_id is None:
             return new_conversation, None
-        st.caption(f"Conversation · `{thread_id[:8]}`")
+
         # Keep the shell mounted while polling replaces only its contents so
         # an open diagnostics panel does not collapse on every update.
         with st.expander(
@@ -920,6 +900,7 @@ def render_sidebar(
             icon=":material/info:",
             expanded=False,
         ):
+            st.caption(f"Conversation · `{thread_id[:8]}`")
             st.caption(
                 "The URL stores routing state so refresh, bookmarking, and "
                 "duplicate-tab workflows return to this conversation."
@@ -1366,35 +1347,33 @@ def _render_native_report_highlights(
                         st.caption(item.get("description", ""))
 
 
+@st.dialog("Full report preview", width="large")
+def _open_report_modal(base_url: str, report_id: str) -> None:
+    try:
+        report = _saved_report(base_url, report_id)
+    except APIError as exc:
+        st.warning(f"Saved report is unavailable: {exc}", icon=":material/warning:")
+        return
+    html = str(report.get("html") or "")
+    st.iframe(
+        html,
+        width="stretch",
+        height=REPORT_PREVIEW_HEIGHT,
+        tab_index=0,
+    )
+
+
 def _render_report(
     client: AgentAPIClient,
     reference: dict[str, Any],
     *,
     widget_key: str,
 ) -> None:
-    """Render native Streamlit report highlights with optional HTML export/preview."""
+    """Render compact report action bar with lazy on-demand HTML preview."""
 
     report_id = str(reference.get("report_id") or "")
-    try:
-        report = _saved_report(client.base_url, report_id)
-    except APIError as exc:
-        st.warning(
-            f"Saved report is unavailable: {exc}",
-            icon=":material/warning:",
-        )
-        return
-
-    html = str(report.get("html") or "")
-    actual_hash = hashlib.sha256(html.encode("utf-8")).hexdigest()
-    expected_hash = str(reference.get("html_sha256") or "")
-    if actual_hash != expected_hash or actual_hash != report.get("html_sha256"):
-        st.error(
-            "The report content hash does not match its stored reference.",
-            icon=":material/security:",
-        )
-        return
-
-    _render_native_report_highlights(client, report_id)
+    title = str(reference.get("title") or "Analytical report")
+    version = reference.get("version", 1)
 
     with st.container(border=True):
         with st.container(
@@ -1403,11 +1382,11 @@ def _render_report(
             gap="small",
         ):
             st.badge(
-                f"Report v{report['version']}",
+                f"Report v{version}",
                 icon=":material/article:",
                 color="blue",
             )
-            st.caption(str(report["title"]))
+            st.caption(title)
         with st.container(horizontal=True, gap="small"):
             st.link_button(
                 "Open full report",
@@ -1415,16 +1394,18 @@ def _render_report(
                 icon=":material/open_in_new:",
                 width="content",
             )
-            st.download_button(
+            st.link_button(
                 "Download HTML report",
-                data=html.encode("utf-8"),
-                file_name=(f"report-{report_id[:8]}-v{report['version']}.html"),
-                mime="text/html",
+                client.report_download_url(report_id),
                 icon=":material/download:",
-                on_click="ignore",
                 width="content",
-                key=f"download_report_{report_id}_{widget_key}",
             )
+            if st.button(
+                "Preview in dialog",
+                icon=":material/open_in_full:",
+                key=f"report_dialog_btn_{report_id}_{widget_key}",
+            ):
+                _open_report_modal(client.base_url, report_id)
         preview = st.expander(
             "Report preview",
             icon=":material/preview:",
@@ -1434,12 +1415,20 @@ def _render_report(
         )
         if preview.open:
             with preview:
-                st.iframe(
-                    html,
-                    width="stretch",
-                    height=REPORT_PREVIEW_HEIGHT,
-                    tab_index=0,
-                )
+                try:
+                    report = _saved_report(client.base_url, report_id)
+                    html = str(report.get("html") or "")
+                    st.iframe(
+                        html,
+                        width="stretch",
+                        height=REPORT_PREVIEW_HEIGHT,
+                        tab_index=0,
+                    )
+                except APIError as exc:
+                    st.warning(
+                        f"Saved report is unavailable: {exc}",
+                        icon=":material/warning:",
+                    )
 
 
 def render_turn(
@@ -1470,6 +1459,10 @@ def render_turn(
 def render_answer(
     client, answer, *, turn_key, source_id, analysis_download_available=True
 ):
+    report = answer.get("report")
+    if report and client is not None:
+        _render_native_report_highlights(client, str(report.get("report_id") or ""))
+
     st.markdown(prose_markdown(answer["answer"]))
     executions = {
         execution["execution_id"]: execution
@@ -1529,7 +1522,10 @@ def render_answer(
         ):
             with st.form(f"report_title_form_{turn_key}_{report['report_id']}"):
                 title = st.text_input(
-                    "Report title", value=report["title"], max_chars=200
+                    "Report title",
+                    value=report["title"],
+                    max_chars=200,
+                    key=f"report_title_input_{turn_key}_{report['report_id']}",
                 )
                 save = st.form_submit_button("Save title")
             if save:
@@ -1591,7 +1587,11 @@ def render_answer(
             widget_key=f"{turn_key}_{index}",
             source_id=source_id,
             executions=executions,
-            expanded=evidence_index == 1,
+            expanded=(
+                evidence_index == 1
+                and not answer.get("charts")
+                and not answer.get("report")
+            ),
         )
 
 
@@ -1657,7 +1657,7 @@ def _render_data_analysis(
         st.caption(forecast.description)
         for note in forecast.warnings:
             st.caption(note)
-        scores = client.get_result(forecast.scores_result_id, limit=10)
+        scores = _saved_result(client.base_url, forecast.scores_result_id, 10)
         st.dataframe(scores["rows"], hide_index=True, key=f"forecast_scores_{widget_key}")
     with st.expander("Analysis methods, outputs, and executed Python", expanded=False):
         st.markdown(prose_markdown(analysis.get("method") or ""))
@@ -1762,6 +1762,16 @@ def render_approval(
         st.caption(
             "Choose a decision for each proposal, then apply them together. Edited code runs exactly as shown."
         )
+        can_quick_approve = all(
+            "approve" in action.get("allowed_decisions", []) for action in actions
+        )
+        if can_quick_approve and st.button(
+            "Approve all as shown",
+            type="primary",
+            icon=":material/bolt:",
+            key=f"review_quick_approve_{run['run_id']}_{cycle_key}",
+        ):
+            return [{"action": "approve"} for _ in actions]
         summary = st.empty()
         decisions = []
         for index, action in enumerate(actions):
@@ -1822,7 +1832,7 @@ def render_approval(
                     st.caption(
                         f"Read-only {action['dialect']} · one statement · {action['timeout_seconds']:g}-second timeout · {action['max_result_rows']}-row cap"
                     )
-                with st.expander(f"Review or edit {language} code"):
+                with st.expander(f"Review or edit {language} code", expanded=True):
                     if language == "Python":
                         st.caption(
                             "Inputs are DataFrames in datasets[alias]; pd and np are preloaded."

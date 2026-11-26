@@ -227,12 +227,14 @@ def generate_report(
         )
         blocks.extend(
             ReportAnalysisBlock(
-                analysis_id=a.analysis_id, title="Analysis", summary=a.answer
+                analysis_id=a.analysis_id,
+                title="Analysis",
+                summary=(a.answer or "Saved analysis findings.")[:5000],
             )
             for a in findings.analyses
             if a.analysis_id and a.analysis_id not in analysis_ids
         )
-        spec = spec.model_copy(update={"blocks": blocks})
+        spec = spec.model_copy(update={"blocks": blocks[:50]})
     evidence = EvidenceResolver(
         thread_id=thread_id,
         source_id=source_id,
@@ -297,16 +299,26 @@ def generate_report(
                     )
                 )
         if findings.partial:
+            callout_body = (
+                "These findings are supported by saved evidence, but the investigation is unfinished. "
+                + " ".join(findings.unresolved_questions)
+            )[:5000]
             extra.insert(
                 0,
                 ReportCalloutBlock(
                     title="Partial investigation",
-                    body="These findings are supported by saved evidence, but the investigation is unfinished. "
-                    + " ".join(findings.unresolved_questions),
+                    body=callout_body,
                     variant="warning",
                 ),
             )
-        spec = spec.model_copy(update={"blocks": [*spec.blocks, *extra]})
+        combined_blocks = [*spec.blocks, *extra]
+        if len(combined_blocks) > 50:
+            # Preserve partial callout if present while staying within ReportSpec max_length=50.
+            if findings.partial and extra:
+                combined_blocks = [extra[0], *spec.blocks[:49]]
+            else:
+                combined_blocks = combined_blocks[:50]
+        spec = spec.model_copy(update={"blocks": combined_blocks})
     if spec.previous_report_id:
         report_store.get(spec.previous_report_id, thread_id, source_id=source_id)
     html = render_report(
@@ -395,7 +407,7 @@ def create_create_report_tool(
                 context.run_id, runtime.tool_call_id, json.dumps(response)
             )
             return response
-        except (ValueError, KeyError, IndexError, OSError) as exc:
+        except (ValueError, KeyError, IndexError, TypeError, OSError) as exc:
             return {"ok": False, "error": str(exc), "retryable": True}
 
     return create_report

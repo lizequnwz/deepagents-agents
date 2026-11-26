@@ -163,27 +163,33 @@ def create_presentation_tools(
                 generate_report,
             )
 
-            spec = build_default_report_spec(
-                answer,
-                title=report_title,
-                question=context.question,
-                result_store=results,
-                thread_id=context.thread_id,
-                source_id=source_id,
-                previous_report_id=runs.get(context.run_id).previous_report_id,
-            )
-            runs.save_report_spec(context.run_id, spec.model_dump(mode="json"))
-            runs.set_phase(context.run_id, "preparing_report")
-            artifact = generate_report(
-                spec,
-                thread_id=context.thread_id,
-                source_id=source_id,
-                result_store=results,
-                analysis_store=analyses,
-                run_store=runs,
-                report_store=reports,
-                findings=answer,
-            )
+            try:
+                spec = build_default_report_spec(
+                    answer,
+                    title=report_title,
+                    question=context.question,
+                    result_store=results,
+                    thread_id=context.thread_id,
+                    source_id=source_id,
+                    previous_report_id=runs.get(context.run_id).previous_report_id,
+                )
+                runs.save_report_spec(context.run_id, spec.model_dump(mode="json"))
+                runs.set_phase(context.run_id, "preparing_report")
+                artifact = generate_report(
+                    spec,
+                    thread_id=context.thread_id,
+                    source_id=source_id,
+                    result_store=results,
+                    analysis_store=analyses,
+                    run_store=runs,
+                    report_store=reports,
+                    findings=answer,
+                )
+            except (ValueError, KeyError, IndexError, TypeError, OSError) as exc:
+                raise ToolException(
+                    f"Findings are saved, but automatic report generation failed ({exc}). "
+                    "Revise chart/evidence selections or call create_report to complete."
+                ) from exc
             runs.attach_report(context.run_id, artifact.reference())
             return {
                 "ok": True,

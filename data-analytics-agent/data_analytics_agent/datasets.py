@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
+import math
 from uuid import uuid4
 from threading import RLock
 from collections.abc import Iterable
@@ -127,8 +129,21 @@ class ResultStore:
                     part = Path(directory) / f"{len(parts)}.parquet"
                     pq.write_table(pa.Table.from_batches([batch]), part)
                     parts.append(part)
+                    raw_preview = batch.slice(0, max(0, 10 - len(preview))).to_pylist()
                     preview.extend(
-                        batch.slice(0, max(0, 10 - len(preview))).to_pylist()
+                        [
+                            {
+                                k: (
+                                    base64.b64encode(v).decode("ascii")
+                                    if isinstance(v, (bytes, bytearray, memoryview))
+                                    else None
+                                    if isinstance(v, float) and not math.isfinite(v)
+                                    else v
+                                )
+                                for k, v in row.items()
+                            }
+                            for row in raw_preview
+                        ]
                     )
                     count += batch.num_rows
                     size += batch.nbytes
@@ -160,14 +175,21 @@ class ResultStore:
             summaries = []
             if profile.columns:
                 agg_exprs = []
+                schema_types = dict(zip(relation.columns, relation.types))
                 for idx, column in enumerate(profile.columns):
                     quoted = '"' + column.name.replace('"', '""') + '"'
+                    dtype_str = str(schema_types.get(column.name, "")).upper()
+                    is_float = dtype_str in {"FLOAT", "DOUBLE", "REAL"}
+                    is_blob = "BLOB" in dtype_str or "BYTEA" in dtype_str
+                    finite_filter = f" FILTER (WHERE NOT isnan({quoted}))" if is_float else ""
+                    min_expr = f"NULL AS __min_{idx}" if is_blob else f"min({quoted}){finite_filter} AS __min_{idx}"
+                    max_expr = f"NULL AS __max_{idx}" if is_blob else f"max({quoted}){finite_filter} AS __max_{idx}"
                     agg_exprs.extend(
                         [
                             f"count({quoted}) AS __nn_{idx}",
                             f"count(distinct {quoted}) AS __dc_{idx}",
-                            f"min({quoted}) AS __min_{idx}",
-                            f"max({quoted}) AS __max_{idx}",
+                            min_expr,
+                            max_expr,
                         ]
                     )
                 all_stats = (
@@ -210,6 +232,9 @@ class ResultStore:
                         "physical_kind": inferred.physical_kind,
                         "role_candidates": inferred.role_candidates,
                         "temporal_kind": inferred.temporal_kind,
+                        "representative_values": (
+                            column.representative_values or inferred.representative_values
+                        ),
                     }
                 )
                 if distinct_values > 30 and distinct_values / max(count, 1) > 0.2:

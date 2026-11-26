@@ -132,7 +132,10 @@ def _table_html(
     def display(row, column):
         value = row.get(column)
         if column in column_formats and value is not None:
-            return format(value, column_formats[column])
+            try:
+                return format(value, column_formats[column])
+            except (TypeError, ValueError):
+                return _value(value)
         return _value(value)
 
     header = "".join(f'<th scope="col">{escape(column)}</th>' for column in columns)
@@ -231,12 +234,21 @@ def _comparison_html(metric, result):
     )
 
 
+def _format_metric_cell(metric, result) -> str:
+    if result.row_count <= metric.row_index:
+        return "—"
+    raw = result.read_rows(1, metric.row_index)[0].get(metric.column)
+    if raw is None:
+        return "—"
+    return metric.prefix + format(raw, metric.number_format) + metric.suffix
+
+
 def _metrics(block: ReportMetricsBlock, results) -> str:
     title = f"<h2>{escape(block.title)}</h2>" if block.title else ""
     items = "".join(
         '<article class="metric-card">'
         f'<p class="metric-label">{escape(metric.label)}</p>'
-        f'<p class="metric-value">{escape(metric.prefix + format(results[metric.result_id].read_rows(1, metric.row_index)[0][metric.column], metric.number_format) + metric.suffix)}</p>'
+        f'<p class="metric-value">{escape(_format_metric_cell(metric, results[metric.result_id]))}</p>'
         + _comparison_html(metric, results[metric.result_id])
         + (
             f'<p class="metric-context">{escape(metric.context)}</p>'
@@ -416,9 +428,10 @@ def _chart(
             "topology must also be embedded. Use a table or non-map chart."
         )
     validate_chart_spec(chart, result)
+    chart_rows = result.rows
     rendered = build_chart(
         chart,
-        result.rows,
+        chart_rows,
         style=PRODUCT_CHART_STYLE,
     )
     chart_html = plotly_to_html(
@@ -448,7 +461,7 @@ def _chart(
                 title=f"Data for {chart.title}",
                 caption="Data used by this chart",
                 columns=result.columns,
-                rows=result.rows,
+                rows=chart_rows,
             )
             + "</details>"
         )

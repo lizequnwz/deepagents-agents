@@ -13,6 +13,7 @@ import plotly.graph_objects as go
 
 from data_analytics_agent.visualization.geocoding import (
     USLocationResolver,
+    get_us_location_resolver,
     normalize_us_state,
 )
 from data_analytics_agent.visualization.schemas import (
@@ -672,7 +673,7 @@ def build_chart(
             frame,
             spec,
             warnings,
-            resolver or USLocationResolver(),
+            resolver or get_us_location_resolver(),
             style,
         )
     elif spec.chart_type in {ChartType.WATERFALL, ChartType.FUNNEL}:
@@ -734,9 +735,30 @@ def build_chart(
             if spec.chart_type is ChartType.BAR and spec.orientation == "horizontal"
             else "error_y"
         )
-        figure.update_traces(
-            **{axis: dict(type="data", array=frame[spec.error_y], visible=True)}
-        )
+        err_frame = frame
+        if spec.chart_type is ChartType.BAR:
+            if spec.x:
+                err_frame = err_frame.loc[err_frame[spec.x].notna()]
+            plotted_columns = [*spec.y]
+            if spec.secondary_y:
+                plotted_columns.append(spec.secondary_y)
+            err_frame = err_frame.loc[err_frame[plotted_columns].notna().any(axis=1)]
+        elif spec.chart_type in {ChartType.LINE, ChartType.AREA} and spec.x:
+            err_frame = err_frame.loc[err_frame[spec.x].notna()]
+        elif spec.chart_type is ChartType.SCATTER:
+            req_cols = [c for c in [spec.x, spec.y[0], spec.size] if c]
+            if req_cols:
+                err_frame = err_frame.loc[err_frame[req_cols].notna().all(axis=1)]
+        err_values = err_frame[spec.error_y]
+        if spec.chart_type is ChartType.BAR and spec.secondary_y:
+            figure.update_traces(
+                selector={"type": "bar"},
+                **{axis: dict(type="data", array=err_values, visible=True)},
+            )
+        else:
+            figure.update_traces(
+                **{axis: dict(type="data", array=err_values, visible=True)}
+            )
     return RenderedChart(
         figure=_style_figure(figure, spec, style),
         warnings=tuple(dict.fromkeys(warnings)),

@@ -52,7 +52,7 @@ def build_data_analysis_subagent(
             result_store,
             source_id=source.source_id,
             model_sample_rows=10,
-            run_store=run_store,
+            run_store=None,
         ),
         create_list_conversation_results_tool(result_store, source_id=source.source_id),
     ]
@@ -91,7 +91,12 @@ def build_data_analysis_subagent(
         "tools": tools,
         "permissions": permissions,
         "middleware": [
-            AssignmentMiddleware(run_store, "data-analysis"),
+            AssignmentMiddleware(
+                run_store,
+                "data-analysis",
+                analyses=analysis_store,
+                source_id=source.source_id,
+            ),
             *review,
             *(middleware or []),
         ],

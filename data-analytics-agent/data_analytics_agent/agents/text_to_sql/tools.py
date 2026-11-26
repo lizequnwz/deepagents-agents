@@ -173,14 +173,15 @@ def create_query_saved_results_tool(results, runs, *, source_id):
         parsed = validate_readonly_sql(query, dialect="duckdb")
         from sqlglot import exp
 
-        ctes = {cte.alias_or_name for cte in parsed.find_all(exp.CTE)}
+        ctes = {cte.alias_or_name.casefold() for cte in parsed.find_all(exp.CTE)}
+        bound_names = {name.casefold() for name in bindings}
         safe_table_fns = {"generate_series", "range", "unnest"}
 
         def _allowed_table(table: exp.Table) -> bool:
             if table.db or table.catalog:
                 return False
             if isinstance(table.this, exp.Identifier):
-                return table.name in set(bindings) | ctes
+                return table.name.casefold() in (bound_names | ctes)
             if isinstance(table.this, (exp.GenerateSeries, exp.Unnest)):
                 return True
             if isinstance(table.this, exp.Anonymous):
@@ -313,54 +314,75 @@ def create_inspect_conversation_result_tool(
             }
         if sample not in {"head", "random"}:
             return {"ok": False, "error": "sample must be head or random"}
+        from contextlib import nullcontext
+
         quote = lambda value: '"' + value.replace('"', '""') + '"'
-        with duckdb.connect() as db:
-            db.read_parquet(result.parquet_path).create_view("dataset")
-            predicates = []
-            values = []
-            for name, value in (filters or {}).items():
-                predicates.append(f"{quote(name)} IS NOT DISTINCT FROM ?")
-                values.append(value)
-            where = " WHERE " + " AND ".join(predicates) if predicates else ""
-            selection = ", ".join(map(quote, columns))
-            relation = db.sql(
-                "SELECT " + selection + " FROM dataset" + where, params=values
+        worker_ctx = (
+            run_store.worker(context.run_id)
+            if run_store is not None
+            else nullcontext()
+        )
+        with (
+            worker_ctx,
+            duckdb.connect(config={"enable_external_access": False}) as db,
+        ):
+            cancel_ctx = (
+                cancellable_query(db, run_store.cancel_event(context.run_id), 30)
+                if run_store is not None
+                else nullcontext()
             )
-            count = relation.count("*").fetchone()[0]
-            observations = (
-                relation.order("random()") if sample == "random" else relation
-            )
-            rows = (
-                observations.limit(min(model_sample_rows, 10))
-                .to_arrow_table()
-                .to_pylist()
-            )
-            summaries = {}
-            for name, datatype in zip(columns, relation.types):
-                field = quote(name)
-                nonnull, distinct, minimum, maximum = relation.aggregate(
-                    f"count({field}),count(distinct {field}),min({field}),max({field})"
-                ).fetchone()
-                summary = {
-                    "null_count": count - nonnull,
-                    "distinct_count": distinct,
-                    "minimum": minimum,
-                    "maximum": maximum,
-                }
-                if any(
-                    t in str(datatype) for t in ["INT", "FLOAT", "DOUBLE", "DECIMAL"]
-                ):
-                    summary["quantiles"] = relation.aggregate(
-                        f"quantile_cont({field}, [0.25,0.5,0.75])"
-                    ).fetchone()[0]
-                else:
-                    summary["frequencies"] = (
-                        relation.aggregate(f"{field},count(*) as frequency", field)
-                        .order("frequency desc")
-                        .limit(5)
-                        .fetchall()
-                    )
-                summaries[name] = summary
+            with cancel_ctx:
+                import pyarrow.parquet as pq
+
+                db.register("dataset", pq.read_table(result.parquet_path))
+                predicates = []
+                values = []
+                for name, value in (filters or {}).items():
+                    predicates.append(f"{quote(name)} IS NOT DISTINCT FROM ?")
+                    values.append(value)
+                where = " WHERE " + " AND ".join(predicates) if predicates else ""
+                selection = ", ".join(map(quote, columns))
+                relation = db.sql(
+                    "SELECT " + selection + " FROM dataset" + where, params=values
+                )
+                count = relation.count("*").fetchone()[0]
+                observations = (
+                    relation.order("random()") if sample == "random" else relation
+                )
+                rows = (
+                    observations.limit(min(model_sample_rows, 10))
+                    .to_arrow_table()
+                    .to_pylist()
+                )
+                summaries = {}
+                for name, datatype in zip(columns, relation.types):
+                    field = quote(name)
+                    nonnull, distinct, minimum, maximum = relation.aggregate(
+                        f"count({field}),count(distinct {field}),min({field}),max({field})"
+                    ).fetchone()
+                    summary = {
+                        "null_count": count - nonnull,
+                        "distinct_count": distinct,
+                        "minimum": minimum,
+                        "maximum": maximum,
+                    }
+                    if any(
+                        t in str(datatype)
+                        for t in ["INT", "FLOAT", "DOUBLE", "DECIMAL"]
+                    ):
+                        summary["quantiles"] = relation.aggregate(
+                            f"quantile_cont({field}, [0.25,0.5,0.75])"
+                        ).fetchone()[0]
+                    else:
+                        summary["frequencies"] = (
+                            relation.aggregate(
+                                f"{field},count(*) as frequency", field
+                            )
+                            .order("frequency desc")
+                            .limit(5)
+                            .fetchall()
+                        )
+                    summaries[name] = summary
         from pydantic_core import to_jsonable_python
 
         return to_jsonable_python(

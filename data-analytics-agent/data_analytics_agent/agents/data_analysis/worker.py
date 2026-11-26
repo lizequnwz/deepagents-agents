@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, time as dt_time, timedelta
+from decimal import Decimal
 import base64
 from io import BytesIO
 import json
@@ -17,15 +19,29 @@ import numpy as np
 import pandas as pd
 
 
+def _is_missing_scalar(value: Any) -> bool:
+    if value is None or value is pd.NA or value is pd.NaT:
+        return True
+    if isinstance(value, (dict, list, tuple, set, bytes, bytearray, np.ndarray, pd.Series, pd.DataFrame)):
+        return False
+    try:
+        result = pd.isna(value)
+    except Exception:
+        return False
+    return bool(result) if isinstance(result, (bool, np.bool_)) else False
+
+
 def _json_value(value: Any) -> Any:
-    if value is None:
+    if _is_missing_scalar(value):
         return None
     if isinstance(value, np.generic):
         return _json_value(value.item())
-    if isinstance(value, pd.Timestamp):
+    if isinstance(value, Decimal):
+        return float(value) if value.is_finite() else None
+    if isinstance(value, (pd.Timestamp, pd.Timedelta, datetime, date, dt_time)):
         return value.isoformat()
-    if isinstance(value, pd.Timedelta):
-        return value.isoformat()
+    if isinstance(value, timedelta):
+        return str(value)
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, str | int | float | bool):
@@ -35,6 +51,25 @@ def _json_value(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [_json_value(item) for item in value]
     return str(value)
+
+
+def _deduplicate_columns(columns: list[str]) -> list[str]:
+    seen: dict[str, int] = {}
+    unique: list[str] = []
+    for raw in columns:
+        base = str(raw)
+        if base not in seen:
+            seen[base] = 1
+            unique.append(base)
+        else:
+            seen[base] += 1
+            candidate = f"{base}_{seen[base]}"
+            while candidate in seen:
+                seen[base] += 1
+                candidate = f"{base}_{seen[base]}"
+            seen[candidate] = 1
+            unique.append(candidate)
+    return unique
 
 
 def _table_output(name: str, frame: pd.DataFrame, limits: dict[str, Any]):
@@ -49,14 +84,14 @@ def _table_output(name: str, frame: pd.DataFrame, limits: dict[str, Any]):
             f"{limits['max_output_columns']}."
         )
     clean = frame.copy()
-    clean.columns = [str(column) for column in clean.columns]
+    clean.columns = _deduplicate_columns([str(column) for column in clean.columns])
     return {
         "name": name,
         "kind": "table",
         "columns": list(clean.columns),
         "rows": [
-            {str(key): _json_value(value) for key, value in row.items()}
-            for row in clean.to_dict(orient="records")
+            {col: _json_value(val) for col, val in zip(clean.columns, row_vals)}
+            for row_vals in clean.itertuples(index=False, name=None)
         ],
     }
 
@@ -151,8 +186,11 @@ def _normalize_outputs(
             continue
         if isinstance(value, pd.Series):
             column_name = str(value.name or "value")
+            series_copy = value.copy()
+            if series_copy.index.name == column_name:
+                series_copy.index = series_copy.index.rename(f"{column_name}_index")
             outputs.append(
-                _table_output(name, value.rename(column_name).reset_index(), limits)
+                _table_output(name, series_copy.rename(column_name).reset_index(), limits)
             )
         elif isinstance(value, pd.DataFrame):
             outputs.append(_table_output(name, value, limits))
@@ -177,7 +215,26 @@ def _normalize_outputs(
             outputs.append({"name": name, "kind": "text", "text": "[]"})
         elif isinstance(value, str):
             outputs.append({"name": name, "kind": "text", "text": value})
-        elif value is None or isinstance(value, str | int | float | bool | np.generic):
+        elif (
+            _is_missing_scalar(value)
+            or isinstance(
+                value,
+                (
+                    str,
+                    int,
+                    float,
+                    bool,
+                    np.generic,
+                    Decimal,
+                    pd.Timestamp,
+                    pd.Timedelta,
+                    datetime,
+                    date,
+                    dt_time,
+                    timedelta,
+                ),
+            )
+        ):
             outputs.append(
                 {"name": name, "kind": "scalar", "value": _json_value(value)}
             )

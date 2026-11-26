@@ -40,7 +40,13 @@ class DelegationMiddleware(AgentMiddleware):
             slot = self._sync_slots.get(key)
             if slot is None:
                 if len(self._sync_slots) >= 256:
-                    self._sync_slots.clear()
+                    idle = [
+                        k
+                        for k, sem in self._sync_slots.items()
+                        if getattr(sem, "_value", 0) >= self._capacity(k[1])
+                    ]
+                    for k in idle[:128]:
+                        self._sync_slots.pop(k, None)
                 slot = BoundedSemaphore(self._capacity(kind))
                 self._sync_slots[key] = slot
             return slot
@@ -58,7 +64,7 @@ class DelegationMiddleware(AgentMiddleware):
                 idle_keys = [
                     existing
                     for existing, sem in loop_slots.items()
-                    if not sem.locked() and not getattr(sem, "_waiters", None)
+                    if not sem.locked()
                 ]
                 for existing in idle_keys[:128]:
                     loop_slots.pop(existing, None)
@@ -78,6 +84,8 @@ class DelegationMiddleware(AgentMiddleware):
             ),
             None,
         )
+        if message and any(c["name"] == "write_todos" for c in message.tool_calls):
+            return None
         assignments = (
             [c for c in message.tool_calls if c["name"] == "task"] if message else []
         )

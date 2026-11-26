@@ -78,6 +78,13 @@ def _final_answer_response_format() -> ToolStrategy[CoordinatorResponse]:
     return ToolStrategy(CoordinatorResponse)
 
 
+def _supports_openai_reasoning(model_name: str) -> bool:
+    lower = (model_name or "").strip().lower()
+    if lower.startswith(("gpt-4o", "gpt-4.1", "gpt-4-turbo", "gpt-3.5")):
+        return False
+    return True
+
+
 def _build_chat_model(
     settings: Settings,
     model: Any | None = None,
@@ -91,10 +98,11 @@ def _build_chat_model(
         return model
     options: dict[str, Any] = {"streaming": False}
     if settings.model_provider == "openai":
-        options.update(
-            reasoning_effort=reasoning_effort or settings.specialist_reasoning_effort,
-            use_responses_api=True,
-        )
+        options["use_responses_api"] = True
+        if _supports_openai_reasoning(settings.model):
+            options["reasoning_effort"] = (
+                reasoning_effort or settings.specialist_reasoning_effort
+            )
         model_kwargs: dict[str, Any] = {}
         if prompt_cache_key:
             model_kwargs["prompt_cache_key"] = prompt_cache_key
@@ -261,12 +269,13 @@ def _summarization_override(
 
 
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_HARNESS_PROFILE_LOCK = Lock()
 _REGISTERED_HARNESS_PROFILE_KEYS: set[str] = set()
 _TODO_TOOL_DESCRIPTION = (
     "Track multi-step analytical plans (pending, in_progress, completed). "
     "Use for broad investigations, multi-part reports, or before dispatching "
     "parallel subagent tasks. Skip for simple totals, rankings, or metadata questions. "
-    "Call at most once per turn; update statuses as work completes."
+    "Update step statuses concisely as major milestones complete."
 )
 
 
@@ -312,18 +321,19 @@ def _configure_harness_profile(model: Any, settings: Settings) -> None:
     """Expose only usable filesystem tools and the two owned specialists."""
 
     key = _model_harness_profile_key(model, settings)
-    if key in _REGISTERED_HARNESS_PROFILE_KEYS:
-        return
-    register_harness_profile(
-        key,
-        HarnessProfile(
-            general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
-            excluded_tools=frozenset(
-                {"write_file", "edit_file", "delete", "ls", "glob", "grep"}
+    with _HARNESS_PROFILE_LOCK:
+        if key in _REGISTERED_HARNESS_PROFILE_KEYS:
+            return
+        register_harness_profile(
+            key,
+            HarnessProfile(
+                general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+                excluded_tools=frozenset(
+                    {"write_file", "edit_file", "delete", "ls", "glob", "grep"}
+                ),
             ),
-        ),
-    )
-    _REGISTERED_HARNESS_PROFILE_KEYS.add(key)
+        )
+        _REGISTERED_HARNESS_PROFILE_KEYS.add(key)
 
 
 def build_agent(

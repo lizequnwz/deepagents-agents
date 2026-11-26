@@ -150,20 +150,25 @@ def _serialize(value):
 
 
 def _paths(catalog, start, target):
-    """Breadth-first bounded alternatives, without expanding their definitions."""
+    """Breadth-first shortest-path alternatives, without expanding their definitions."""
     queue = deque([(start, (), frozenset([start]))])
-    found, steps = [], 0
+    found, shortest, steps = [], None, 0
     while queue and len(found) < 2 and steps < 2000:
         node, path, seen = queue.popleft()
+        if shortest is not None and len(path) > shortest:
+            break
         steps += 1
         if node == target:
+            shortest = len(path)
             found.append(path)
+            continue
+        if shortest is not None and len(path) >= shortest:
             continue
         for edge in sorted(catalog.adjacency.get(node, ()), key=lambda e: e.name):
             other = edge.to_dataset if edge.from_dataset == node else edge.from_dataset
             if other not in seen:
                 queue.append((other, (*path, edge), seen | {other}))
-    return found, bool(queue) and steps >= 2000
+    return found, bool(queue) and shortest is None and steps >= 2000
 
 
 def discovery_candidates(catalog, question, *, role_queries=None, candidate_dataset_names=None):

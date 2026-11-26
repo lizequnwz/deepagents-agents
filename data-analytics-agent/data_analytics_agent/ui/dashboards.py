@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -18,6 +18,29 @@ _METRIC_FORMAT_PRESETS: dict[str, str] = {
     "Percent (12.3%)": ".1%",
     "Signed decimal (+1,234.56)": "+,.2f",
 }
+
+
+def _sync_metric_format_preset(preset_key: str, input_key: str) -> None:
+    chosen = st.session_state.get(preset_key)
+    if chosen in _METRIC_FORMAT_PRESETS:
+        st.session_state[input_key] = _METRIC_FORMAT_PRESETS[chosen]
+
+
+def _parse_iso_date(raw: Any) -> date | None:
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
+        except ValueError:
+            return None
 
 
 def pack_dashboard_rows(
@@ -128,25 +151,28 @@ def _render_metric_card(
             icon=":material/tune:",
             help="Adjust display number format without rerunning queries",
         ):
-            preset_labels = list(_METRIC_FORMAT_PRESETS)
-            default_idx = (
-                list(_METRIC_FORMAT_PRESETS.values()).index(current_fmt)
-                if current_fmt in _METRIC_FORMAT_PRESETS.values()
-                else 0
-            )
-            choice = st.selectbox(
+            preset_key = f"metric_fmt_preset_{identity}_{comp_id}"
+            input_key = f"metric_fmt_input_{identity}_{comp_id}"
+            preset_values = list(_METRIC_FORMAT_PRESETS.values())
+            if current_fmt in preset_values:
+                preset_labels = list(_METRIC_FORMAT_PRESETS)
+                default_idx = preset_values.index(current_fmt)
+            else:
+                preset_labels = [f"Custom ({current_fmt})", *_METRIC_FORMAT_PRESETS]
+                default_idx = 0
+            st.session_state.setdefault(input_key, current_fmt)
+            st.selectbox(
                 "Preset",
                 preset_labels,
                 index=default_idx,
-                key=f"metric_fmt_preset_{identity}_{comp_id}",
+                key=preset_key,
                 disabled=controls_disabled,
+                on_change=_sync_metric_format_preset,
+                args=(preset_key, input_key),
             )
             custom_fmt = st.text_input(
                 "Python format",
-                value=_METRIC_FORMAT_PRESETS[choice]
-                if choice in _METRIC_FORMAT_PRESETS
-                else current_fmt,
-                key=f"metric_fmt_input_{identity}_{comp_id}",
+                key=input_key,
                 disabled=controls_disabled,
             )
             if st.button(
@@ -293,7 +319,17 @@ def _render_component_card(
                     config={"displaylogo": False, "responsive": True},
                 )
                 if selection_fields and selection_event:
-                    field_info = selection_fields[0]
+                    if len(selection_fields) > 1:
+                        field_idx = st.selectbox(
+                            "Selection dimension",
+                            range(len(selection_fields)),
+                            format_func=lambda idx: selection_fields[idx]["label"],
+                            key=f"xsel_dim_{identity}_{comp_id}",
+                            label_visibility="collapsed",
+                        )
+                        field_info = selection_fields[field_idx]
+                    else:
+                        field_info = selection_fields[0]
                     picked = extract_plotly_selection_values(
                         selection_event, field_info["point_key"]
                     )
@@ -328,39 +364,47 @@ def _render_component_card(
                                     revision.get("applied_filters") or {}
                                 )
                                 next_values[matching_filter["id"]] = picked
-                                client.request(
-                                    "POST",
-                                    f"{prefix}/{selected}/actions",
-                                    json={
-                                        "expected_revision": identity,
-                                        "request_id": str(uuid4()),
-                                        "action": "filter",
-                                        "filter_values": next_values,
-                                    },
-                                )
-                                st.rerun()
+                                try:
+                                    client.request(
+                                        "POST",
+                                        f"{prefix}/{selected}/actions",
+                                        json={
+                                            "expected_revision": identity,
+                                            "request_id": str(uuid4()),
+                                            "action": "filter",
+                                            "filter_values": next_values,
+                                        },
+                                    )
+                                except APIError as exc:
+                                    st.error(str(exc))
+                                else:
+                                    st.rerun()
                             if component.get("analysis_result_id") and st.button(
                                 "Explain selection",
                                 key=f"xdrill_{identity}_{comp_id}",
                                 disabled=controls_disabled,
                             ):
-                                client.request(
-                                    "POST",
-                                    f"{prefix}/{selected}/actions",
-                                    json={
-                                        "expected_revision": identity,
-                                        "request_id": str(uuid4()),
-                                        "action": "drill",
-                                        "component_id": comp_id,
-                                        "selection": {
-                                            "result_id": component["analysis_result_id"],
-                                            "column": field_info["column"],
-                                            "values": picked,
+                                try:
+                                    client.request(
+                                        "POST",
+                                        f"{prefix}/{selected}/actions",
+                                        json={
+                                            "expected_revision": identity,
+                                            "request_id": str(uuid4()),
+                                            "action": "drill",
+                                            "component_id": comp_id,
+                                            "selection": {
+                                                "result_id": component["analysis_result_id"],
+                                                "column": field_info["column"],
+                                                "values": picked,
+                                            },
+                                            "question": f"Explain the selected {field_info['column']} observations within the applied dashboard scope.",
                                         },
-                                        "question": f"Explain the selected {field_info['column']} observations within the applied dashboard scope.",
-                                    },
-                                )
-                                st.rerun()
+                                    )
+                                except APIError as exc:
+                                    st.error(str(exc))
+                                else:
+                                    st.rerun()
             else:
                 st.info("No data matches the applied filters.")
             if component.get("analysis_result_id"):
@@ -422,23 +466,55 @@ def _render_add_filter_popover(
     ]
     if not data_components:
         return
+    # Collect known columns from table/chart components so users can pick instead of guessing.
+    candidate_columns: list[str] = []
+    for comp in data_components:
+        for col in comp.get("columns") or []:
+            if col not in candidate_columns:
+                candidate_columns.append(col)
+        for sf in comp.get("selection_fields") or []:
+            col = sf.get("column")
+            if col and col not in candidate_columns:
+                candidate_columns.append(col)
+    default_bound = [
+        c["id"] for c in data_components if c.get("type") in {"chart", "table"}
+    ] or [c["id"] for c in data_components]
     with st.popover(
         "Add filter",
         icon=":material/filter_alt:",
         disabled=controls_disabled,
     ):
         with st.form(f"add_filter_form_{identity}"):
-            label = st.text_input("Filter label", placeholder="e.g. Region or Date")
-            kind = st.selectbox("Filter kind", ["category", "date_range"])
-            column = st.text_input(
-                "Column name",
-                placeholder="Exact saved column name",
-                help="Must exist in every bound component's saved dataset.",
+            label = st.text_input(
+                "Filter label",
+                placeholder="e.g. Region or Date",
+                key=f"add_filter_label_{identity}",
             )
+            kind = st.selectbox(
+                "Filter kind",
+                ["category", "date_range"],
+                key=f"add_filter_kind_{identity}",
+            )
+            if candidate_columns:
+                column = st.selectbox(
+                    "Column name",
+                    options=candidate_columns,
+                    accept_new_options=True,
+                    key=f"add_filter_col_select_{identity}",
+                    help="Select or type an exact column present in every bound panel's dataset.",
+                )
+            else:
+                column = st.text_input(
+                    "Column name",
+                    placeholder="Exact saved column name",
+                    key=f"add_filter_col_text_{identity}",
+                    help="Must exist in every bound component's saved dataset.",
+                )
             chosen_ids = st.multiselect(
                 "Bound panels",
                 options=[c["id"] for c in data_components],
-                default=[c["id"] for c in data_components],
+                default=default_bound,
+                key=f"add_filter_panels_{identity}",
                 format_func=lambda cid: next(
                     (c["title"] for c in data_components if c["id"] == cid), cid
                 ),
@@ -540,9 +616,7 @@ def _render_dashboard_workspace(
 
     # Header & action bar
     st.subheader(spec["title"], anchor=False)
-    st.caption(
-        f"Version {revision['version']} · Saved {revision['created_at']} · Source completeness is unknown."
-    )
+    st.caption(f"Version {revision['version']} · Saved {revision['created_at']}")
     if spec.get("description"):
         st.caption(spec["description"])
 
@@ -565,6 +639,65 @@ def _render_dashboard_workspace(
             disabled=controls_disabled,
             help="Reorder panels and adjust widths (1/3, 2/3, 3/3) with zero LLM calls",
         )
+        if editing:
+            if st.button(
+                "Save layout",
+                key=f"save_layout_top_{identity}",
+                type="primary",
+                icon=":material/check:",
+                disabled=controls_disabled,
+            ):
+                try:
+                    client.request(
+                        "POST",
+                        f"{prefix}/{selected}/view",
+                        json={
+                            "expected_revision": identity,
+                            "request_id": str(uuid4()),
+                            "component_order": st.session_state[order_state_key],
+                            "component_spans": st.session_state[spans_state_key],
+                        },
+                    )
+                    st.session_state.pop(edit_key, None)
+                except APIError as exc:
+                    st.error(str(exc))
+                else:
+                    st.rerun()
+            if st.button(
+                "Reset layout",
+                key=f"cancel_layout_top_{identity}",
+                disabled=controls_disabled,
+            ):
+                st.session_state.pop(order_state_key, None)
+                st.session_state.pop(spans_state_key, None)
+                st.session_state.pop(edit_key, None)
+                st.rerun()
+        with st.popover(
+            "Rename",
+            icon=":material/edit:",
+            disabled=controls_disabled,
+        ):
+            with st.form(f"dashboard_title_{identity}"):
+                new_title = st.text_input(
+                    "Dashboard title",
+                    spec["title"],
+                    key=f"dashboard_title_input_{identity}",
+                )
+                if st.form_submit_button("Save title", type="primary", disabled=controls_disabled):
+                    try:
+                        client.request(
+                            "POST",
+                            f"{prefix}/{selected}/view",
+                            json={
+                                "expected_revision": identity,
+                                "request_id": str(uuid4()),
+                                "title": new_title,
+                            },
+                        )
+                    except APIError as exc:
+                        st.error(str(exc))
+                    else:
+                        st.rerun()
         _render_add_filter_popover(
             client,
             prefix,
@@ -578,16 +711,20 @@ def _render_dashboard_workspace(
             key=f"refresh_dashboard_{identity}",
             disabled=controls_disabled,
         ):
-            client.request(
-                "POST",
-                f"{prefix}/{selected}/actions",
-                json={
-                    "expected_revision": identity,
-                    "request_id": str(uuid4()),
-                    "action": "refresh",
-                },
-            )
-            st.rerun()
+            try:
+                client.request(
+                    "POST",
+                    f"{prefix}/{selected}/actions",
+                    json={
+                        "expected_revision": identity,
+                        "request_id": str(uuid4()),
+                        "action": "refresh",
+                    },
+                )
+            except APIError as exc:
+                st.error(str(exc))
+            else:
+                st.rerun()
         if revision.get("report_id"):
             st.link_button(
                 "Download dashboard report",
@@ -609,7 +746,11 @@ def _render_dashboard_workspace(
         )
 
     # Filter bar
+    title_by_comp_id = {
+        c["id"]: c.get("title") or c["id"] for c in view.get("components") or []
+    }
     values: dict[str, list[Any]] = {}
+    invalid_date_filters: list[str] = []
     declared_filters = view.get("filters") or []
     if declared_filters:
         applied_badges = [
@@ -628,13 +769,29 @@ def _render_dashboard_workspace(
                 )
                 with filter_cols[idx % len(filter_cols)]:
                     if filtering["kind"] == "date_range":
+                        parsed_dates = [
+                            d for d in (_parse_iso_date(v) for v in current) if d is not None
+                        ]
+                        date_default = (
+                            (parsed_dates[0], parsed_dates[-1])
+                            if len(parsed_dates) >= 2
+                            else (parsed_dates[0], parsed_dates[0])
+                            if len(parsed_dates) == 1
+                            else ()
+                        )
                         selected_dates = st.date_input(
                             filtering["label"],
-                            value=tuple(date.fromisoformat(v) for v in current),
+                            value=date_default,
                             key=f"dashboard_filter_{identity}_{key}",
                             disabled=controls_disabled,
                         )
-                        values[key] = [d.isoformat() for d in selected_dates]
+                        if isinstance(selected_dates, date):
+                            values[key] = [selected_dates.isoformat(), selected_dates.isoformat()]
+                        elif len(selected_dates) == 1:
+                            invalid_date_filters.append(filtering["label"])
+                            values[key] = [selected_dates[0].isoformat()]
+                        else:
+                            values[key] = [d.isoformat() for d in selected_dates]
                     else:
                         options = list(filtering["options"])
                         options.extend(v for v in current if v not in options)
@@ -648,14 +805,19 @@ def _render_dashboard_workspace(
                         )
                     if filtering.get("description"):
                         st.caption(filtering["description"])
-                    st.caption(
-                        "Applies to: "
-                        + ", ".join(b["component_id"] for b in filtering["bindings"])
-                    )
+                    bound_titles = [
+                        title_by_comp_id.get(b["component_id"], b["component_id"])
+                        for b in filtering["bindings"]
+                    ]
+                    st.caption("Applies to: " + ", ".join(bound_titles))
             with st.container(horizontal=True):
                 apply = st.form_submit_button(
                     "Apply filters",
                     type="primary",
+                    disabled=controls_disabled,
+                )
+                save_draft = st.form_submit_button(
+                    "Save draft choices",
                     disabled=controls_disabled,
                 )
                 reset = st.form_submit_button(
@@ -663,29 +825,62 @@ def _render_dashboard_workspace(
                     disabled=controls_disabled,
                 )
             if apply:
-                client.request(
-                    "POST",
-                    f"{prefix}/{selected}/actions",
-                    json={
-                        "expected_revision": identity,
-                        "request_id": str(uuid4()),
-                        "action": "filter",
-                        "filter_values": values,
-                    },
-                )
-                st.rerun()
+                if invalid_date_filters:
+                    st.error(
+                        f"Select both start and end dates for: {', '.join(invalid_date_filters)}."
+                    )
+                else:
+                    try:
+                        client.request(
+                            "POST",
+                            f"{prefix}/{selected}/actions",
+                            json={
+                                "expected_revision": identity,
+                                "request_id": str(uuid4()),
+                                "action": "filter",
+                                "filter_values": values,
+                            },
+                        )
+                    except APIError as exc:
+                        st.error(str(exc))
+                    else:
+                        st.rerun()
+            if save_draft:
+                if invalid_date_filters:
+                    st.error(
+                        f"Select both start and end dates for: {', '.join(invalid_date_filters)}."
+                    )
+                else:
+                    try:
+                        client.request(
+                            "POST",
+                            f"{prefix}/{selected}/view",
+                            json={
+                                "expected_revision": identity,
+                                "request_id": str(uuid4()),
+                                "saved_filter_values": values,
+                            },
+                        )
+                    except APIError as exc:
+                        st.error(str(exc))
+                    else:
+                        st.rerun()
             if reset:
-                client.request(
-                    "POST",
-                    f"{prefix}/{selected}/actions",
-                    json={
-                        "expected_revision": identity,
-                        "request_id": str(uuid4()),
-                        "action": "filter",
-                        "filter_values": {f["id"]: [] for f in declared_filters},
-                    },
-                )
-                st.rerun()
+                try:
+                    client.request(
+                        "POST",
+                        f"{prefix}/{selected}/actions",
+                        json={
+                            "expected_revision": identity,
+                            "request_id": str(uuid4()),
+                            "action": "filter",
+                            "filter_values": {f["id"]: [] for f in declared_filters},
+                        },
+                    )
+                except APIError as exc:
+                    st.error(str(exc))
+                else:
+                    st.rerun()
 
     # Arrange components using draft order/spans when editing
     definitions = _dashboard_definition_map(revision)
@@ -756,24 +951,6 @@ def _render_dashboard_workspace(
                             spans_state_key=spans_state_key,
                         )
 
-    # Save title / layout / filter draft form
-    with st.form(f"dashboard_title_{identity}"):
-        title = st.text_input("Dashboard title", spec["title"])
-        submit_label = "Save view"
-        if st.form_submit_button(submit_label, disabled=controls_disabled):
-            payload: dict[str, Any] = {
-                "expected_revision": identity,
-                "request_id": str(uuid4()),
-                "title": title,
-                "saved_filter_values": values,
-            }
-            if editing:
-                payload["component_order"] = st.session_state[order_state_key]
-                payload["component_spans"] = st.session_state[spans_state_key]
-            client.request("POST", f"{prefix}/{selected}/view", json=payload)
-            st.session_state.pop(edit_key, None)
-            st.rerun()
-
     freshness = view.get("freshness") or []
     if freshness:
         with st.expander("Snapshot provenance & freshness", expanded=False):
@@ -784,6 +961,68 @@ def _render_dashboard_workspace(
                 )
 
 
+def list_conversation_dashboards(
+    client,
+    thread_id: str,
+) -> list[dict[str, Any]]:
+    """Fetch saved dashboards for a conversation."""
+    prefix = f"/api/conversations/{thread_id}/dashboards"
+    try:
+        return client.request("GET", prefix)["dashboards"]
+    except (APIError, ValueError) as exc:
+        st.error(str(exc))
+        return []
+
+
+def _promote_report_callback(
+    client,
+    thread_id: str,
+    prefix: str,
+    run_id: str,
+) -> None:
+    try:
+        created = client.request(
+            "POST",
+            prefix,
+            json={"run_id": run_id, "request_id": f"promote-{run_id}"},
+        )
+        st.session_state[f"dashboard_choice_{thread_id}"] = created["revision"][
+            "dashboard_id"
+        ]
+        st.session_state[f"workspace_view_mode_{thread_id}"] = "Dashboard"
+        st.session_state.pop(f"promote_dashboard_error_{thread_id}", None)
+    except (APIError, ValueError) as exc:
+        st.session_state[f"promote_dashboard_error_{thread_id}"] = str(exc)
+
+
+def render_promote_report_to_dashboard(
+    client,
+    thread_id: str,
+    conversation: dict[str, Any],
+    *,
+    disabled: bool = False,
+) -> None:
+    """Offer a lightweight 1-click promotion action when reports exist but no dashboard is saved yet."""
+    turns_with_reports = [
+        turn for turn in conversation["turns"] if turn["answer"].get("report")
+    ]
+    if not turns_with_reports:
+        return
+    prefix = f"/api/conversations/{thread_id}/dashboards"
+    if err := st.session_state.pop(f"promote_dashboard_error_{thread_id}", None):
+        st.error(err)
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.caption(":material/dashboard_customize: Want live filters and resizable KPI panels?")
+        st.button(
+            "Save latest report as dashboard",
+            key=f"promote_dashboard_{thread_id}",
+            icon=":material/add_chart:",
+            disabled=disabled,
+            on_click=_promote_report_callback,
+            args=(client, thread_id, prefix, turns_with_reports[-1]["run_id"]),
+        )
+
+
 def render_dashboards(
     client,
     thread_id: str,
@@ -791,71 +1030,30 @@ def render_dashboards(
     *,
     react_ui_enabled: bool,
     disabled: bool = False,
+    dashboards: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Render the default dynamic Streamlit dashboard canvas when dashboards exist."""
+    """Render the interactive Streamlit dashboard canvas."""
     prefix = f"/api/conversations/{thread_id}/dashboards"
     turns_with_reports = [
         turn for turn in conversation["turns"] if turn["answer"].get("report")
     ]
+    if dashboards is None:
+        dashboards = list_conversation_dashboards(client, thread_id)
+    if not dashboards:
+        render_promote_report_to_dashboard(
+            client, thread_id, conversation, disabled=disabled
+        )
+        return
+
     try:
-        dashboards = client.request("GET", prefix)["dashboards"]
+        _render_dashboard_workspace(
+            client,
+            thread_id,
+            prefix,
+            dashboards,
+            turns_with_reports,
+            react_ui_enabled=react_ui_enabled,
+            disabled=disabled,
+        )
     except (APIError, ValueError) as exc:
         st.error(str(exc))
-        return
-
-    if not dashboards:
-        panel = st.expander(
-            "Saved dashboards",
-            key=f"dashboards_open_{thread_id}",
-            on_change="rerun",
-            icon=":material/dashboard:",
-        )
-        if not panel.open:
-            return
-        with panel:
-            if turns_with_reports and st.button(
-                "Save latest report as dashboard",
-                key=f"save_dashboard_{thread_id}",
-                disabled=disabled,
-            ):
-                try:
-                    created = client.request(
-                        "POST",
-                        prefix,
-                        json={
-                            "run_id": turns_with_reports[-1]["run_id"],
-                            "request_id": str(uuid4()),
-                        },
-                    )
-                    st.session_state[f"dashboard_choice_{thread_id}"] = created[
-                        "revision"
-                    ]["dashboard_id"]
-                    st.rerun()
-                except (APIError, ValueError) as exc:
-                    st.error(str(exc))
-            st.caption("Save a completed report, or ask for a dashboard in chat.")
-        return
-
-    # Open by default as the primary dynamic Streamlit dashboard canvas!
-    panel = st.expander(
-        "Saved dashboards",
-        expanded=True,
-        key=f"dashboards_open_{thread_id}",
-        on_change="rerun",
-        icon=":material/dashboard:",
-    )
-    if not panel.open:
-        return
-    with panel:
-        try:
-            _render_dashboard_workspace(
-                client,
-                thread_id,
-                prefix,
-                dashboards,
-                turns_with_reports,
-                react_ui_enabled=react_ui_enabled,
-                disabled=disabled,
-            )
-        except (APIError, ValueError) as exc:
-            st.error(str(exc))

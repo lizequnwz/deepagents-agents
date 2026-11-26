@@ -3,11 +3,28 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any
 
 import httpx
 
 from data_analytics_agent.schemas import API_CONTRACT_VERSION
+
+_CLIENT_POOL_LOCK = Lock()
+_CLIENT_POOL: dict[str, httpx.Client] = {}
+
+
+def _http_client(base_url: str) -> httpx.Client:
+    key = base_url.rstrip("/")
+    with _CLIENT_POOL_LOCK:
+        client = _CLIENT_POOL.get(key)
+        if client is None or client.is_closed:
+            client = httpx.Client(
+                base_url=key,
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            )
+            _CLIENT_POOL[key] = client
+        return client
 
 
 def api_contract_error(health: dict[str, Any]) -> str | None:
@@ -51,9 +68,9 @@ class AgentAPIClient:
         self, method: str, path: str, *, timeout: float = 20.0, **kwargs: Any
     ) -> httpx.Response:
         try:
-            response = httpx.request(
+            response = _http_client(self.base_url).request(
                 method,
-                f"{self.base_url.rstrip('/')}{path}",
+                path,
                 timeout=timeout,
                 **kwargs,
             )
@@ -310,3 +327,8 @@ class AgentAPIClient:
         """Return the browser-facing full-page report URL."""
 
         return f"{self.base_url.rstrip('/')}/api/reports/{report_id}/view"
+
+    def report_download_url(self, report_id: str) -> str:
+        """Return the direct streaming download URL for a saved HTML report."""
+
+        return f"{self.base_url.rstrip('/')}/api/reports/{report_id}/download"

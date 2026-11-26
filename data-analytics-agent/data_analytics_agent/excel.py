@@ -123,11 +123,27 @@ def read_excel_table(content, selection, settings):
         formula_rows, value_rows = ws.iter_rows(**args), values.iter_rows(**args)
         header = next(formula_rows)
         next(value_rows)
-        if any(c.data_type == "f" or not isinstance(c.value, str) for c in header):
-            raise ValueError(
-                "The header must contain distinct nonempty text column names; select its exact row and columns."
+        names = []
+        for c in header:
+            if (
+                c.data_type == "f"
+                or c.value is None
+                or isinstance(c.value, bool)
+                or not isinstance(c.value, (str, int, float, date, datetime))
+            ):
+                raise ValueError(
+                    "The header must contain distinct nonempty column names; select its exact row and columns."
+                )
+            text_header = (
+                c.value.isoformat()
+                if isinstance(c.value, (date, datetime))
+                else str(c.value).strip()
             )
-        names = [c.value for c in header]
+            if not text_header:
+                raise ValueError(
+                    "The header must contain distinct nonempty column names; select its exact row and columns."
+                )
+            names.append(text_header)
         columns = [[] for _ in names]
         formula_count, padded = 0, set()
         estimated_bytes = 0

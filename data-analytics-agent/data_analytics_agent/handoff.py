@@ -16,8 +16,10 @@ class AssignmentState(AgentState):
 class AssignmentMiddleware(AgentMiddleware):
     state_schema = AssignmentState
 
-    def __init__(self, runs, specialist):
+    def __init__(self, runs, specialist, *, analyses=None, source_id: str | None = None):
         self.runs, self.specialist = runs, specialist
+        self.analyses = analyses
+        self.source_id = source_id
 
     def before_agent(self, state, runtime):
         assignment_id = state.get("assignment_id") or str(uuid4())
@@ -88,6 +90,68 @@ class AssignmentMiddleware(AgentMiddleware):
         record = self.runs.assignment(state["run_id"], state["assignment_id"])
         if record.completion is not None:
             return {"structured_response": record.completion}
+        if self.specialist == "data-analysis" and self.analyses is not None:
+            executions = [
+                item
+                for item in self.runs.get_python_execution(
+                    state["run_id"], hydrate_workflow_sources=False
+                )
+                if item.assignment_id == state["assignment_id"]
+            ]
+            successful = [item for item in executions if item.error is None]
+            if executions:
+                from data_analytics_agent.agents.data_analysis.schemas import (
+                    DataAnalysisOutcome,
+                    DataAnalysisResult,
+                )
+
+                last_ok = successful[-1] if successful else None
+                final_outputs = (
+                    {last_ok.execution_id: [o.name for o in last_ok.outputs]}
+                    if last_ok and last_ok.outputs
+                    else {}
+                )
+                final_result_ids = (
+                    list(last_ok.output_datasets.values()) if last_ok else []
+                )
+                produced = {
+                    key
+                    for ex in executions
+                    for key in ex.output_datasets.values()
+                }
+                input_ids = list(
+                    dict.fromkeys(
+                        key
+                        for ex in (successful or executions)
+                        for key in ex.inputs.values()
+                        if key not in produced
+                    )
+                )
+                partial_result = DataAnalysisResult(
+                    outcome=DataAnalysisOutcome.PARTIAL,
+                    analysis_kind=record.analysis_kind or "general",
+                    final_outputs=final_outputs,
+                    final_result_ids=final_result_ids,
+                    input_result_ids=input_ids,
+                    executions=executions,
+                    answer="Assignment ended before finish_analysis; partial Python evidence was preserved automatically.",
+                    warnings=[
+                        "Analysis budget or turn limit ended before explicit finish_analysis."
+                    ],
+                )
+                saved = self.analyses.save(
+                    thread_id=state["thread_id"],
+                    source_id=self.source_id or state.get("source_id", ""),
+                    analysis=partial_result,
+                )
+                receipt = saved.analysis.model_facing()
+                self.runs.finish_assignment(
+                    state["run_id"],
+                    state["assignment_id"],
+                    receipt,
+                    state.get("correction_ids", []),
+                )
+                return {"structured_response": receipt}
         # SQL's model writes only interpretation. Code attaches every saved result.
         response = state.get("structured_response")
         narrative = (

@@ -6,9 +6,7 @@ import csv
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -144,41 +142,18 @@ def stage_document(services, content, filename, thread_id=None):
         raise ValueError("Upload a PDF, UTF-8 text or Markdown document.")
     if not content or len(content) > services.settings.upload_max_bytes:
         raise ValueError("Document is empty or exceeds UPLOAD_MAX_BYTES.")
-    # Parsing is bounded separately from model or source execution.
+    # Parse in-process for text/Markdown and bounded PDFs; surface real parse errors.
     with TemporaryDirectory(prefix="analytics-document-") as directory:
-        path, output = Path(directory) / "input", Path(directory) / "parsed.json"
+        path = Path(directory) / "input"
         path.write_bytes(content)
-        environment = {
-            key: os.environ[key]
-            for key in ("PATH", "LANG", "LC_ALL", "SYSTEMROOT")
-            if key in os.environ
-        }
         try:
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "data_analytics_agent.documents",
-                    str(path),
-                    filename,
-                    str(output),
-                ],
-                env=environment,
-                cwd=directory,
-                capture_output=True,
-                timeout=60,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError("Document extraction exceeded 60 seconds.") from exc
-        if result.returncode or not output.is_file():
+            payload = _parse_document(path, filename)
+        except ValueError:
+            raise
+        except Exception as exc:
             raise ValueError(
                 "The document could not be parsed; use a readable PDF or UTF-8 text."
-            )
-        if output.stat().st_size > 8_000_000:
-            raise ValueError("Extracted document exceeds its size limit.")
-        payload = json.loads(output.read_text())
-        if "error" in payload:
-            raise ValueError(payload["error"])
+            ) from exc
     with services._lock:
         created = thread_id is None
         if created:
@@ -235,9 +210,22 @@ def import_document_table(services, doc, table_index, header_row=0):
     rows = table["rows"]
     if not 0 <= header_row < len(rows) - 1:
         raise ValueError("Choose a header row followed by data.")
+    raw_rows = rows[header_row:]
+    header = []
+    seen_cols: dict[str, int] = {}
+    for col_idx, cell in enumerate(raw_rows[0], 1):
+        clean_col = " ".join(str(cell or "").split()).strip() or f"column_{col_idx}"
+        key = clean_col.casefold()
+        if key in seen_cols:
+            seen_cols[key] += 1
+            clean_col = f"{clean_col}_{seen_cols[key]}"
+        else:
+            seen_cols[key] = 1
+        header.append(clean_col)
     content = io.StringIO()
     writer = csv.writer(content)
-    writer.writerows(rows[header_row:])
+    writer.writerow(header)
+    writer.writerows(raw_rows[1:])
     suffix = f"-page-{table['page']}-table-{table_index + 1}.csv"
     filename = doc.filename[: 255 - len(suffix)] + suffix
     return stage_upload(

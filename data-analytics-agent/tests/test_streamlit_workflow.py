@@ -130,20 +130,23 @@ def test_first_question_routes_or_keeps_editable_draft(test_settings, monkeypatc
         ).run(timeout=15)
         assert not app.exception
         assert not services.conversations.list()
-        assert app.selectbox(key="draft_source").value == ""
+        assert app.session_state["draft_source"] == ""
+        assert not any(s.label == "Data source" for s in app.selectbox)
+        assert len(app.get("file_uploader")) == 1
         guidance = "What data sources and questions I can ask?"
         app.chat_input[0].set_value(guidance).run(timeout=15)
         assert not app.exception
         assert any("The right source depends" in item.value for item in app.markdown)
         assert any("Available data sources" in item.value for item in app.markdown)
         assert not app.chat_input[0].value
-        next(b for b in app.button if b.label == example.question).click().run(timeout=15)
+        next(b for b in app.button if b.label == example.label).click().run(timeout=15)
         assert app.chat_input[0].value == example.question
-        assert app.selectbox(key="draft_source").value == "test"
+        assert app.session_state["draft_source"] == "test"
         select_source.assert_not_awaited()
         assert not services.conversations.list()
 
-        app.selectbox(key="draft_source").select("").run(timeout=15)
+        next(b for b in app.button if b.label == "Clear selection").click().run(timeout=15)
+        assert app.session_state["draft_source"] == ""
         question = "Show activity"
         app.chat_input[0].set_value(question).run(timeout=15)
         assert not app.exception
@@ -152,7 +155,7 @@ def test_first_question_routes_or_keeps_editable_draft(test_settings, monkeypatc
         assert not services.conversations.list()
 
         next(b for b in app.button if b.label == "Use Test source").click().run(timeout=15)
-        assert app.selectbox(key="draft_source").value == "test"
+        assert app.session_state["draft_source"] == "test"
         app.chat_input[0].set_value(question).run(timeout=15)
         assert not app.exception
         manual, = services.conversations.list()
@@ -161,7 +164,7 @@ def test_first_question_routes_or_keeps_editable_draft(test_settings, monkeypatc
         select_source.assert_awaited_once()
 
         next(b for b in app.button if b.label == "New conversation").click().run(timeout=15)
-        assert app.selectbox(key="draft_source").value == ""
+        assert app.session_state["draft_source"] == ""
         app.chat_input[0].set_value("Show the alternate artist catalog").run(timeout=15)
         assert not app.exception
         automatic, previous = services.conversations.list()
@@ -505,3 +508,98 @@ def test_table_attachment_in_established_warehouse_requires_file_conversation(
         else:
             assert len(services.conversations.list()) == 1
             assert app.chat_input[0].value == "Explore this table"
+
+
+def test_workspace_view_switcher_hidden_until_dashboard_exists(
+    workspace, test_settings, monkeypatch
+):
+    from data_analytics_agent.reporting.schemas import ReportSpec
+    from data_analytics_agent.reporting.tools import generate_report
+    from data_analytics_agent.schemas import ChatTurn, FinalAnswer, ResultReference
+
+    w = workspace
+    dataset = w.results.save(
+        columns=["month", "revenue"],
+        rows=[{"month": "2025-01", "revenue": 10}, {"month": "2025-02", "revenue": 20}],
+        thread_id=w.thread,
+        source_id="test",
+        executed_sql="SELECT month, revenue FROM sales",
+    )
+    report = generate_report(
+        ReportSpec(
+            title="Revenue report",
+            blocks=[
+                {
+                    "type": "metrics",
+                    "metrics": [
+                        {
+                            "label": "Revenue",
+                            "result_id": dataset.result_id,
+                            "column": "revenue",
+                        }
+                    ],
+                }
+            ],
+        ),
+        thread_id=w.thread,
+        source_id="test",
+        result_store=w.results,
+        analysis_store=w.analyses,
+        run_store=w.runs,
+        report_store=w.reports,
+    )
+    answer = FinalAnswer(
+        answer="Revenue rose.",
+        primary_result_id=dataset.result_id,
+        results=[
+            ResultReference(
+                result_id=dataset.result_id,
+                executed_sql=dataset.executed_sql,
+                originating_question=dataset.originating_question,
+                short_label=dataset.short_label,
+            )
+        ],
+        report=report.reference(),
+    )
+    w.runs.publish(w.run, answer)
+    w.runs.attach_report(w.run, report.reference())
+    w.runs.complete(w.run, answer)
+    w.conversations.complete_run(
+        w.thread,
+        w.run,
+        ChatTurn(run_id=w.run, user_message="Show revenue", answer=answer),
+    )
+    services = Services(settings=test_settings, storage=w.storage)
+    with TestClient(create_app(services)) as api:
+
+        def request(self, method, path, **kwargs):
+            kwargs.pop("timeout", None)
+            response = api.request(method, path, **kwargs)
+            if response.status_code >= 400:
+                raise APIError(
+                    str(response.json().get("detail")), status_code=response.status_code
+                )
+            return response.json()
+
+        monkeypatch.setattr(AgentAPIClient, "request", request)
+        app = AppTest.from_file(str(Path(__file__).parents[1] / "streamlit_app.py"))
+        app.query_params["thread_id"] = w.thread
+        app.run(timeout=15)
+        assert not app.exception
+        # Before any dashboard exists, no workspace view switcher is shown
+        switcher_key = f"workspace_view_mode_{w.thread}"
+        assert not any(s.key == switcher_key for s in app.segmented_control)
+
+        # Promote the report to a dashboard -> switcher appears with 2 modes (Dashboard | Chat)
+        next(
+            b for b in app.button if b.label == "Save latest report as dashboard"
+        ).click().run(timeout=15)
+        assert not app.exception
+        switcher = next(s for s in app.segmented_control if s.key == switcher_key)
+        assert switcher.options == ["Dashboard (1)", "Chat (1)"]
+        assert switcher.value == "Dashboard"
+
+        # Switch to Chat view -> turns render cleanly
+        switcher.select("Chat (1)").run(timeout=15)
+        assert not app.exception
+        assert next(s for s in app.segmented_control if s.key == switcher_key).value == "Chat"

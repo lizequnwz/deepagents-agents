@@ -31,11 +31,14 @@ def create_dashboard_tool(results, analyses, runs, reports, dashboards, *, sourc
     ) -> dict:
         """Prepare a persistent dashboard from DashboardSpec JSON after publish_findings.
 
-        Compose metric components with ReportMetric saved column/row bindings,
-        chart components with chart_id, tables with result_id (row_limit up to 500)
-        and text notes. Each component has a stable id and span 1, 2 or 3. Filters
-        declare id, label, kind category/date_range and explicit component_id/column
-        bindings. Do not invent numerical values, HTML, scripts or warehouse queries.
+        JSON shape: {"title": str, "description": str, "components": [
+          {"id": str, "type": "metric", "span": 1, "metric": {"label": str, "result_id": str, "column": str, "row_index": 0, "number_format": ",.2f", "prefix": "", "suffix": ""}},
+          {"id": str, "type": "chart", "span": 3, "chart_id": str},
+          {"id": str, "type": "table", "span": 3, "title": str, "result_id": str, "columns": [str], "row_limit": 25},
+          {"id": str, "type": "text", "span": 3, "title": str, "body": str}
+        ], "filters": [
+          {"id": str, "label": str, "kind": "category"|"date_range", "bindings": [{"component_id": str, "column": str}]}
+        ]}.
         For dashboard actions, preserve component IDs/types and filter definitions.
         Set auto_report=True to deterministically generate and attach the matching
         HTML report in the same call without calling create_report separately.
@@ -82,7 +85,7 @@ def create_dashboard_tool(results, analyses, runs, reports, dashboards, *, sourc
                 **options,
             )
             report_payload = None
-            if auto_report and runs.report_reference(context.run_id) is None:
+            if auto_report:
                 report_spec = build_default_report_spec(
                     run.findings,
                     title=spec.title,
@@ -126,7 +129,7 @@ def create_dashboard_tool(results, analyses, runs, reports, dashboards, *, sourc
                 context.run_id, runtime.tool_call_id, json.dumps(response)
             )
             return response
-        except (ValueError, KeyError, IndexError, OSError) as exc:
+        except (ValueError, KeyError, IndexError, TypeError, OSError) as exc:
             return {"ok": False, "error": str(exc), "retryable": True}
 
     return create_dashboard
@@ -165,7 +168,7 @@ def create_update_dashboard_view_tool(
                         "ok": False,
                         "error": "No saved dashboard exists in this conversation to update.",
                     }
-                target_id = existing[-1].dashboard_id
+                target_id = existing[0].dashboard_id
             current = dashboards.get(target_id, context.thread_id, source_id=source_id)
             edit = DashboardViewEdit(
                 expected_revision=current.revision_id,

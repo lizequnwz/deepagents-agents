@@ -224,13 +224,21 @@ def _bounded_process_output(
             time.sleep(0.05)
     except subprocess.TimeoutExpired:
         if os.name == "posix":
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         else:
             process.kill()
         process.wait()
         timed_out = True
     else:
         timed_out = False
+        if os.name == "posix":
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
     for thread in threads:
         thread.join(timeout=2)
     return (
@@ -367,6 +375,7 @@ def execute_python(
             warnings.append("Standard output was truncated for display.")
         if stderr_truncated:
             warnings.append("Standard error was truncated for display.")
+        written_images: list[Path] = []
         try:
             outputs = []
             artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -374,32 +383,39 @@ def execute_python(
                 if image := item.pop("image_base64", None):
                     target = artifact_dir / f"{execution_id}-{index}.png"
                     target.write_bytes(base64.b64decode(image))
+                    written_images.append(target)
                     item["image_path"] = str(target)
                 outputs.append(AnalysisOutput.model_validate(item))
-        except ValueError as exc:
-            raise AnalysisExecutionError(
-                "The Python worker returned an invalid bounded output.",
-                code="python_output_invalid",
-                stdout=stdout,
-                stderr=stderr,
-            ) from exc
-        import pyarrow.parquet as pq
+            import pyarrow.parquet as pq
 
-        derived = {}
-        for name, path in payload.get("output_datasets", {}).items():
-            candidate = Path(path).resolve()
-            if candidate.parent != workdir.resolve():
-                raise AnalysisExecutionError("Invalid output dataset path.")
-            saved = result_store.save_batches(
-                pq.ParquetFile(candidate).iter_batches(),
-                thread_id=thread_id,
-                source_id=source_id,
-                purpose=name,
-                kind="python",
-                parent_result_ids=list(inputs.values()),
-                execution_id=execution_id,
-            )
-            derived[name] = saved.result_id
+            derived = {}
+            for name, path in payload.get("output_datasets", {}).items():
+                candidate = Path(path).resolve()
+                if candidate.parent != workdir.resolve():
+                    raise AnalysisExecutionError("Invalid output dataset path.")
+                saved = result_store.save_batches(
+                    pq.ParquetFile(candidate).iter_batches(),
+                    thread_id=thread_id,
+                    source_id=source_id,
+                    purpose=name,
+                    kind="python",
+                    parent_result_ids=list(inputs.values()),
+                    execution_id=execution_id,
+                )
+                derived[name] = saved.result_id
+        except Exception as exc:
+            for image_path in written_images:
+                image_path.unlink(missing_ok=True)
+            if isinstance(exc, AnalysisExecutionError):
+                raise
+            if isinstance(exc, ValueError):
+                raise AnalysisExecutionError(
+                    "The Python worker returned an invalid bounded output.",
+                    code="python_output_invalid",
+                    stdout=stdout,
+                    stderr=stderr,
+                ) from exc
+            raise
         storage = getattr(result_store, "storage", None)
         _store_workflow_bundle(storage, workflow_sha256, workflow_sources)
         return PythonExecutionResult(

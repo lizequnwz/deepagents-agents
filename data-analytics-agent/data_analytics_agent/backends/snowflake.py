@@ -254,6 +254,7 @@ class SnowflakeBackend:
             return []
         # Resolve only configured source identities; never enumerate other schemas.
         requested = []
+        seen_names: set[str] = set()
         by_scope = {}
         for name in table_names:
             table = normalize_identifiers(
@@ -269,9 +270,11 @@ class SnowflakeBackend:
                     "Use a table, schema.table or database.schema.table identity with explicit identifiers."
                 )
             requested.append((name, table))
-            by_scope.setdefault((table.catalog or None, table.db or None), []).append(
-                (name, table)
-            )
+            if name not in seen_names:
+                seen_names.add(name)
+                by_scope.setdefault((table.catalog or None, table.db or None), []).append(
+                    (name, table)
+                )
         found: dict[str, list[ColumnInfo]] = {}
         for (database, schema), entries in by_scope.items():
             metadata_table = exp.Table(
